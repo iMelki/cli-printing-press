@@ -47,6 +47,7 @@ const (
 	PIIKindPhoneUS       = "phone-us"
 	PIIKindZipPlus4      = "zip-plus-4"
 	PIIKindPostalAddress = "postal-address"
+	PIIKindAccountID     = "account-id"
 )
 
 // Categories the agent picks from when accepting a finding. The closed
@@ -125,14 +126,12 @@ var piiDetectors = []piiDetector{
 	},
 	{
 		kind: PIIKindPhoneUS,
-		// US-shaped 10-digit phone with optional +1 prefix and
-		// parens/separators. NANP requires the area code and the
-		// exchange code to each start with 2-9 — leading 0 or 1 is
-		// not a real US phone. That constraint filters out 10-digit
-		// product UPCs (`0190074442`) and coordinate-shaped numerics
-		// (`106.0512973`) without rejecting any real phone shape.
+		// Formatted US phone with optional +1 prefix. NANP requires the
+		// area code and the exchange code to each start with 2-9; requiring
+		// separators/parentheses avoids treating bare 10-digit IDs, DNS SOA
+		// serials, and epoch timestamps as customer phone numbers.
 		// Catches "(415) 555-0123", "415-555-0123", "+1 415 555 0123".
-		pattern: regexp.MustCompile(`\b(?:\+?1[\s.\-]?)?\(?[2-9]\d{2}\)?[\s.\-]?[2-9]\d{2}[\s.\-]?\d{4}\b`),
+		pattern: regexp.MustCompile(`(?:\+?1[\s.\-]+)?(?:\([2-9]\d{2}\)[\s.\-]*|\b[2-9]\d{2}[\s.\-]+)[2-9]\d{2}[\s.\-]+\d{4}\b`),
 	},
 	{
 		kind: PIIKindZipPlus4,
@@ -199,6 +198,8 @@ var piiJSONScalarKeys = map[string]bool{
 }
 
 var piiJSONKeyNeedleRE = regexp.MustCompile(`(?i)"(?:access[_ -]?token|address1?|address2|api[_ -]?key|api[_ -]?token|billing[_ -]?address|card[_ -]?last[_ -]?4|client[_ -]?secret|csrf(?:[_ -]?token)?|customer[_ -]?(?:email|name)|email|first[_ -]?name|full[_ -]?name|invoice(?:[_ -]?number)?|last[_ -]?name|last[_ -]?4|mobile|name|password|phone(?:[_ -]?number)?|postal[_ -]?code|refresh[_ -]?token|secret|session(?:[_ -]?token)?|shipping[_ -]?address|street(?:[_ -]?address)?|token|websocket[_ -]?url|zip)"\s*:`)
+var piiJSONCredentialKeyNeedleRE = regexp.MustCompile(`(?i)"(?:auth(?:entication)?[_ -]?token|[^"\r\n]*sso[^"\r\n]*token)"\s*:`)
+var piiCredentialJWTPattern = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b`)
 
 // RedactPIIText returns text with customer-PII shapes replaced before the
 // text is written to durable artifacts. JSON input preserves non-PII fields
@@ -225,7 +226,7 @@ func RedactPIIJSONKeys(text string) (string, bool) {
 	if strings.TrimSpace(text) == "" {
 		return text, false
 	}
-	if !piiJSONKeyNeedleRE.MatchString(text) {
+	if !piiJSONKeyNeedleRE.MatchString(text) && !piiJSONCredentialKeyNeedleRE.MatchString(text) {
 		return text, false
 	}
 	var parsed any
@@ -307,7 +308,7 @@ func redactPIIJSONLines(text string) (string, bool) {
 }
 
 func redactPIIJSONValue(value any, key string, redactStringPatterns bool) (any, bool) {
-	if key != "" && piiJSONScalarKeys[normalizePIIJSONKey(key)] {
+	if key != "" && isPIIJSONScalarKey(key) {
 		return PIIRedactedSentinel, true
 	}
 
@@ -353,7 +354,7 @@ func redactPIIJSONKeyFragments(text string) (string, bool) {
 			return match
 		}
 		key, err := strconv.Unquote(`"` + pair[1] + `"`)
-		if err != nil || !piiJSONScalarKeys[normalizePIIJSONKey(key)] {
+		if err != nil || !isPIIJSONScalarKey(key) {
 			return match
 		}
 		changed = true
@@ -375,12 +376,42 @@ func normalizePIIJSONKey(key string) string {
 	return key
 }
 
+func isPIIJSONScalarKey(key string) bool {
+	normalized := normalizePIIJSONKey(key)
+	return piiJSONScalarKeys[normalized] ||
+		normalized == "authtoken" ||
+		normalized == "authenticationtoken" ||
+		(strings.HasSuffix(normalized, "token") && hasPIISSOKeySegment(key))
+}
+
+func hasPIISSOKeySegment(key string) bool {
+	lower := strings.ToLower(key)
+	for offset := 0; offset < len(lower); {
+		relative := strings.Index(lower[offset:], "sso")
+		if relative == -1 {
+			return false
+		}
+		idx := offset + relative
+		if idx == 0 || strings.ContainsRune("_- ", rune(key[idx-1])) ||
+			(key[idx] >= 'A' && key[idx] <= 'Z' && key[idx-1] >= 'a' && key[idx-1] <= 'z') {
+			return true
+		}
+		offset = idx + len("sso")
+	}
+	return false
+}
+
+// RedactPIIJWTs removes JWT-shaped credentials before callers truncate text.
+func RedactPIIJWTs(text string) string {
+	return piiCredentialJWTPattern.ReplaceAllString(text, PIIRedactedSentinel)
+}
+
 func redactPIIPatterns(text string) string {
 	redacted := text
 	for _, det := range piiDetectors {
 		redacted = redactDetectorMatches(det, redacted)
 	}
-	return redacted
+	return RedactPIIJWTs(redacted)
 }
 
 func redactDetectorMatches(det piiDetector, text string) string {
@@ -394,6 +425,7 @@ func redactDetectorMatches(det piiDetector, text string) string {
 		match := text[loc[0]:loc[1]]
 		b.WriteString(text[last:loc[0]])
 		if isSyntheticPIIPlaceholder(det.kind, match) ||
+			(det.kind == PIIKindEmail && isBenignEmailContext(text, loc[0], match)) ||
 			(det.kind == PIIKindPhoneUS && isGitHubContextBarePhoneID(text, loc[0], match)) {
 			b.WriteString(match)
 		} else {
@@ -437,9 +469,14 @@ var excludedFiles = map[string]bool{
 // `--spec`. Vendor-published `example:` values (emails, phones,
 // addresses) are documentation, not customer PII, so a Stripe/Zendesk/
 // GitHub spec doesn't false-fail every promote. Exemption is depth-1
-// only; a spec.yaml nested under .manuscripts/ is captured content and
-// stays in scope unless content-detection identifies it as an archived vendor
-// spec (see manuscriptsDir + looksLikeVendorAPISpec). Generated test fixtures
+// only, and it does not apply when the printed CLI's spec source is
+// sniffed: that spec was built from the printer's own session, so its
+// examples can carry the printer's identifiers. Sniffed is read from
+// .printing-press.json (any nesting) or a column-0 / top-level
+// spec_source on the root spec itself. A spec.yaml nested under
+// .manuscripts/ is captured content and stays in scope unless
+// content-detection identifies it as an archived vendor spec (see
+// manuscriptsDir + looksLikeVendorAPISpec). Generated test fixtures
 // under testdata/ are outside the audit scope.
 // Mirrors findArchivedSpec()'s candidate set in
 // internal/pipeline/climanifest.go.
@@ -541,7 +578,13 @@ func isRFCReservedEmail(matched string) bool {
 	if at == -1 || at == len(matched)-1 {
 		return false
 	}
-	domain := strings.ToLower(strings.Trim(matched[at+1:], "."))
+	return IsRFCReservedDomain(matched[at+1:])
+}
+
+// IsRFCReservedDomain keeps the PII email scanner and novel-host gate aligned
+// on documentation placeholders.
+func IsRFCReservedDomain(domain string) bool {
+	domain = strings.ToLower(strings.Trim(strings.TrimSpace(domain), "."))
 	if domain == "example.com" || domain == "example.org" || domain == "example.net" {
 		return true
 	}
@@ -552,6 +595,92 @@ func isRFCReservedEmail(matched string) bool {
 		strings.HasSuffix(domain, ".test") ||
 		strings.HasSuffix(domain, ".invalid") ||
 		strings.HasSuffix(domain, ".localhost")
+}
+
+func isBenignEmailContext(line string, matchStart int, matchedSpan string) bool {
+	return isGitHubNoreplyEmail(matchedSpan) ||
+		isGoToolchainModuleIdentifier(line, matchStart, matchedSpan) ||
+		isURLUserinfoPlaceholderEmail(line, matchStart, matchedSpan)
+}
+
+var goToolchainModuleIdentifierRE = regexp.MustCompile(`(?i)^toolchain@v0\.0\.1-go\d+\.\d+(?:\.\d+)?\.(?:aix|android|darwin|dragonfly|freebsd|illumos|ios|js|linux|netbsd|openbsd|plan9|solaris|wasip1|windows)$`)
+var goToolchainArchSuffixRE = regexp.MustCompile(`(?i)^-(?:386|amd64|arm|arm64|loong64|mips|mips64|mips64le|mipsle|ppc64|ppc64le|riscv64|s390x|wasm)\b`)
+
+func isGoToolchainModuleIdentifier(line string, matchStart int, matched string) bool {
+	if !goToolchainModuleIdentifierRE.MatchString(matched) || matchStart < len("golang.org/") || matchStart+len(matched) > len(line) {
+		return false
+	}
+	before := line[:matchStart]
+	after := line[matchStart+len(matched):]
+	return strings.HasSuffix(before, "golang.org/") && goToolchainArchSuffixRE.MatchString(after)
+}
+
+func isGitHubNoreplyEmail(matched string) bool {
+	lower := strings.ToLower(matched)
+	if !strings.HasSuffix(lower, "@users.noreply.github.com") {
+		return false
+	}
+	local := strings.TrimSuffix(lower, "@users.noreply.github.com")
+	id, handle, ok := strings.Cut(local, "+")
+	if ok {
+		if id == "" || handle == "" {
+			return false
+		}
+		for _, r := range id {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+		return isGitHubHandleLocalPart(handle)
+	}
+	return isGitHubHandleLocalPart(local)
+}
+
+func isGitHubHandleLocalPart(handle string) bool {
+	if handle == "" {
+		return false
+	}
+	for _, r := range handle {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isURLUserinfoPlaceholderEmail(line string, matchStart int, matched string) bool {
+	local, _, ok := strings.Cut(strings.ToLower(matched), "@")
+	if !ok || !map[string]bool{
+		"apikey":   true,
+		"password": true,
+		"pass":     true,
+		"secret":   true,
+		"token":    true,
+	}[local] {
+		return false
+	}
+	prefixStart := matchStart
+	for prefixStart > 0 {
+		r := line[prefixStart-1]
+		if r == '"' || r == '\'' || r == '`' || r == '<' || r == '(' || r == '[' || r == '{' || r == ' ' || r == '\t' || r == '\n' {
+			break
+		}
+		prefixStart--
+	}
+	prefix := strings.ToLower(line[prefixStart:matchStart])
+	if !strings.HasSuffix(prefix, ":") {
+		return false
+	}
+	user := strings.TrimSuffix(prefix, ":")
+	if schemeIdx := strings.LastIndex(user, "://"); schemeIdx != -1 {
+		user = user[schemeIdx+len("://"):]
+	}
+	return map[string]bool{
+		"login":    true,
+		"user":     true,
+		"username": true,
+	}[user]
 }
 
 func isNANPFictionalPhone(matched string) bool {
@@ -609,6 +738,7 @@ func isBareDigits(span string) bool {
 // Per-file scan errors (unreadable file, permission denied) are logged
 // to stderr and skipped — a single bad file does not abort the gate.
 func FindPII(root string) ([]PIIFinding, error) {
+	sniffedSpec := cliSpecSourceIsSniffed(root)
 	var findings []PIIFinding
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -630,7 +760,7 @@ func FindPII(root string) ([]PIIFinding, error) {
 			return err
 		}
 		relSlash := filepath.ToSlash(rel)
-		if !isHighRiskFile(relSlash) {
+		if !isHighRiskFile(relSlash, sniffedSpec) {
 			return nil
 		}
 		fileFindings, err := scanPIIFile(root, path)
@@ -743,12 +873,12 @@ func findPIIInManuscriptsRun(runDir string) ([]PIIFinding, error) {
 // in the scan scope. A file qualifies when its basename matches one
 // of the file globs OR when any path component matches one of the
 // directory globs. excludedFiles overrides matches.
-func isHighRiskFile(relSlash string) bool {
+func isHighRiskFile(relSlash string, sniffedSpec bool) bool {
 	base := filepath.Base(relSlash)
 	if excludedFiles[base] {
 		return false
 	}
-	if !strings.Contains(relSlash, "/") && rootVendorSpecFiles[base] {
+	if !sniffedSpec && !strings.Contains(relSlash, "/") && rootVendorSpecFiles[base] {
 		return false
 	}
 	parts := strings.Split(relSlash, "/")
@@ -771,9 +901,11 @@ func isHighRiskFile(relSlash string) bool {
 	return false
 }
 
-// scanPIIFile runs all detectors against a single file line-by-line.
-// Binary files (null-byte probe) are skipped. Returns findings keyed
-// to the file's path relative to root with forward-slash separators.
+// scanPIIFile runs the detectors against a single file. Regex detectors
+// walk line by line; account identifiers are matched structurally so a
+// key and its value can sit on different lines. Binary files (null-byte
+// probe) are skipped. Returns findings keyed to the file's path relative
+// to root with forward-slash separators.
 func scanPIIFile(root, path string) ([]PIIFinding, error) {
 	rel, err := filepath.Rel(root, path)
 	if err != nil {
@@ -807,21 +939,23 @@ func scanPIIFileWithRel(path, relSlash string) ([]PIIFinding, error) {
 		return nil, nil
 	}
 
+	rest, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, err
+	}
+	return scanPIIContent(relSlash, string(rest)), nil
+}
+
+func scanPIIContent(relSlash, content string) []PIIFinding {
 	var findings []PIIFinding
-	lineNumber := 0
-	for {
-		line, readErr := reader.ReadString('\n')
-		if readErr != nil && readErr != io.EOF {
-			return nil, readErr
-		}
-		if line == "" && readErr == io.EOF {
-			break
-		}
-		lineNumber++
+	forEachPIILine(content, func(line string, lineNumber int) {
 		for _, det := range piiDetectors {
 			for _, match := range det.pattern.FindAllStringIndex(line, -1) {
 				matchedSpan := line[match[0]:match[1]]
 				if isSyntheticPIIPlaceholder(det.kind, matchedSpan) {
+					continue
+				}
+				if det.kind == PIIKindEmail && isBenignEmailContext(line, match[0], matchedSpan) {
 					continue
 				}
 				if det.kind == PIIKindPhoneUS && isGitHubContextBarePhoneID(line, match[0], matchedSpan) {
@@ -836,11 +970,32 @@ func scanPIIFileWithRel(path, relSlash string) ([]PIIFinding, error) {
 				})
 			}
 		}
-		if readErr == io.EOF {
-			break
+	})
+	findings = append(findings, scanAccountIdentifiers(relSlash, content)...)
+	return findings
+}
+
+// forEachPIILine preserves the previous ReadString framing: the newline
+// stays on the line, and a trailing newline does not create an extra empty line.
+func forEachPIILine(content string, fn func(line string, lineNumber int)) {
+	if content == "" {
+		return
+	}
+	lineNumber := 0
+	rest := content
+	for {
+		lineNumber++
+		i := strings.IndexByte(rest, '\n')
+		if i < 0 {
+			fn(rest, lineNumber)
+			return
+		}
+		fn(rest[:i+1], lineNumber)
+		rest = rest[i+1:]
+		if rest == "" {
+			return
 		}
 	}
-	return findings, nil
 }
 
 // PIIFindingID returns a stable 12-hex-char identifier for the finding.

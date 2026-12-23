@@ -226,6 +226,22 @@ Use `""` for commands that scan all local resources. The helpers write only to
 stderr, so JSON/stdout output stays stable; `--max-age 0` disables stale-read
 hints.
 
+Local-store query plans must also call out SQLite's open-rows constraint. SQLite
+uses a single connection by default, so a command must not issue a follow-up
+`QueryContext` or `QueryRowContext` while iterating a parent `*sql.Rows`. Plan
+store-query features with the drain-first pattern: scan the first result set
+into plain structs/slices, check `rows.Err()`, close `rows`, then run any
+ID-to-name resolution, parent-to-child expansion, or local join follow-up
+queries.
+
+For local-store write features, do not plan a `store.Upsert` or
+`store.UpsertBatch` call inside an open `db.DB().BeginTx` write transaction.
+Those helpers begin their own write transaction, and SQLite WAL only permits one
+writer. Either use helpers that write through the same `*sql.Tx`, or commit the
+custom-table transaction before calling the pooled store upsert helpers. Treat
+upsert errors as command failures; discarding them can silently drop cached
+resources after a busy timeout.
+
 Every hand-written novel command must also declare its data-source strategy in
 the command source file:
 
@@ -233,13 +249,35 @@ the command source file:
 // pp:data-source local
 ```
 
+Generated novel-command scaffolds already declare `auto`. Edit that existing
+directive when the implementation is narrower instead of adding a second one.
+
 Use exactly one of:
 - `auto` for commands that honor `--data-source auto|local|live` by choosing
-  live data with local fallback.
+  live data, then falling back locally only when the store can answer the same
+  question. That is a synced top-level collection, or a parent-scoped
+  sub-collection whose rows were stored with `parent_id` (pass `resourceType`
+  as the stored name or the path segment; camelCase, snake_case, and
+  kebab-case names for the same resource resolve to the stored table). A
+  local read that cannot apply a row-selecting parameter (`filter`,
+  `orderBy`/`sort`/`order`, search, cursor, or an equality key that is not a
+  stored field) fails closed with a clear error naming those parameters and
+  suggesting `--data-source live`. It must not return a different row set.
+  `auto` does the same when live is unreachable. Projection parameters such
+  as `fields` stay warnings. Use `live` instead of `auto` when the read is
+  not a synced collection.
 - `local` for commands that only read synced/local SQLite data. These commands
   must reject `--data-source live` with a clear "no live equivalent" error.
 - `live` for commands that only call the remote API. These commands must reject
   `--data-source local` with a clear "no local data source" error.
+- `computed` for pure-computation commands that intentionally calculate from
+  embedded policy/math/reference rules rather than calling an API or reading the
+  local store. TODO stubs still fail dogfood even with this annotation.
+
+Root rejects an incompatible `--data-source` for a `live` or `local` annotation
+before any network or store access. `auto`, `computed`, and unannotated
+commands are unchanged. A command that is live or local only in some modes
+stays unannotated and validates in its own RunE.
 
 Dogfood reports hand-written novel commands that omit the annotation or use an
 unknown strategy.

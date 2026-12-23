@@ -1,9 +1,11 @@
 package generator
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -34,7 +36,9 @@ type novelFeatureFlagRender struct {
 }
 
 type novelFeatureChildRender struct {
-	Ident string
+	Ident       string
+	CommandPath string
+	Example     string
 }
 
 type novelFeatureTestRender struct {
@@ -42,7 +46,7 @@ type novelFeatureTestRender struct {
 	Ident       string
 	CommandPath string
 	CommandArgs []string
-	SkipMessage string
+	CommandLeaf string
 }
 
 type novelFeatureStubNode struct {
@@ -132,6 +136,21 @@ func (g *Generator) novelFeatureChildrenByParent() map[string][]novelFeatureChil
 	return out
 }
 
+func (g *Generator) novelFeatureFrameworkChildren() map[string][]novelFeatureChildRender {
+	all := g.novelFeatureChildrenByParent()
+	active := g.activeFrameworkCobraUseNames()
+	out := map[string][]novelFeatureChildRender{}
+	for parent, children := range all {
+		if strings.ContainsAny(parent, " \t") {
+			continue
+		}
+		if _, ok := active[parent]; ok {
+			out[parent] = children
+		}
+	}
+	return out
+}
+
 func (g *Generator) renderNovelFeatureNode(node *novelFeatureStubNode, generatedPaths map[string]struct{}) (*novelFeatureCommandRender, error) {
 	var renderedChildren []novelFeatureChildRender
 	for _, child := range sortedNovelChildren(node) {
@@ -140,16 +159,31 @@ func (g *Generator) renderNovelFeatureNode(node *novelFeatureStubNode, generated
 			return nil, err
 		}
 		if rendered != nil {
-			renderedChildren = append(renderedChildren, novelFeatureChildRender{Ident: rendered.Ident})
+			renderedChildren = append(renderedChildren, novelFeatureChildRender{
+				Ident:       rendered.Ident,
+				CommandPath: rendered.CommandPath,
+				Example:     rendered.Example,
+			})
 		}
 	}
 
 	data := g.novelFeatureCommandData(node)
 	data.Children = renderedChildren
+	if data.Example == "" && node.feature == nil {
+		data.Example = novelFeatureParentExample(renderedChildren, g.Spec.Name)
+	}
 	outPath := filepath.Join("internal", "cli", novelFeatureStubFileName(node.path))
+	if g.novelFeatureStubCollidesWithActiveFrameworkCommand(node.path) {
+		fmt.Fprintf(os.Stderr, "warning: novel feature command %q would shadow framework cobra command %q at runtime (every printed CLI registers `<cli> %s` as a built-in); skipping novel stub. Rename the feature — e.g. %q\n",
+			data.CommandPath, node.segment, node.segment, g.novelFeatureFrameworkCollisionSuggestion(node.segment))
+		return nil, nil
+	}
 	if g.novelFeatureStubShouldSkipGenerated(node.path, generatedPaths) {
 		fmt.Fprintf(os.Stderr, "warning: novel feature command %q maps to generated command path; skipping novel stub\n", data.CommandPath)
 		return nil, nil
+	}
+	if err := g.migrateLegacyNovelFeatureStubPath(node.path, outPath); err != nil {
+		return nil, err
 	}
 	if exists, hasConstructor := g.novelFeatureStubExistingFileConstructorStatus(node.path); exists {
 		if !hasConstructor {
@@ -169,7 +203,7 @@ func (g *Generator) renderNovelFeatureNode(node *novelFeatureStubNode, generated
 			Ident:       data.Ident,
 			CommandPath: data.CommandPath,
 			CommandArgs: strings.Fields(data.CommandPath),
-			SkipMessage: "TODO: implement table-driven tests for " + data.CommandPath,
+			CommandLeaf: node.segment,
 		}
 		if err := g.renderTemplate("novel_feature_command_test.go.tmpl", testPath, testData); err != nil {
 			return nil, fmt.Errorf("rendering novel feature command test %s: %w", data.CommandPath, err)
@@ -180,16 +214,73 @@ func (g *Generator) renderNovelFeatureNode(node *novelFeatureStubNode, generated
 }
 
 func (g *Generator) novelFeatureStubShouldSkip(parts []string, generatedPaths map[string]struct{}) bool {
-	return g.novelFeatureStubShouldSkipGenerated(parts, generatedPaths) || g.novelFeatureStubExistingFileMissingConstructor(parts)
+	return g.novelFeatureStubShouldSkipGenerated(parts, generatedPaths) || g.novelFeatureStubCollidesWithActiveFrameworkCommand(parts) || g.novelFeatureStubExistingFileMissingConstructor(parts)
 }
 
 func (g *Generator) novelFeatureStubShouldSkipGenerated(parts []string, generatedPaths map[string]struct{}) bool {
 	return novelFeatureStubCollidesWithGeneratedCommand(parts, generatedPaths)
 }
 
+// Only root paths compete with framework commands for registration on rootCmd.
+// Nested paths remain valid because they attach beneath the existing framework
+// parent instead of shadowing it (`sync verify`).
+func (g *Generator) novelFeatureStubCollidesWithActiveFrameworkCommand(parts []string) bool {
+	if len(parts) != 1 {
+		return false
+	}
+	_, ok := g.activeFrameworkCobraUseNames()[parts[0]]
+	return ok
+}
+
+func (g *Generator) novelFeatureFrameworkCollisionSuggestion(use string) string {
+	if g != nil && g.Spec != nil && g.Spec.Name != "" {
+		return strings.ReplaceAll(strings.ToLower(g.Spec.Name), "_", "-") + "_" + use
+	}
+	return use + "_feature"
+}
+
 func (g *Generator) novelFeatureStubExistingFileMissingConstructor(parts []string) bool {
 	exists, hasConstructor := g.novelFeatureStubExistingFileConstructorStatus(parts)
 	return exists && !hasConstructor
+}
+
+func (g *Generator) migrateLegacyNovelFeatureStubPath(parts []string, outPath string) error {
+	legacyName := novelFeatureStubLegacyFileName(parts)
+	currentName := novelFeatureStubFileName(parts)
+	if legacyName == currentName {
+		return nil
+	}
+
+	legacyPath := filepath.Join("internal", "cli", legacyName)
+	if err := g.renameLegacyNovelFeatureFile(legacyPath, outPath); err != nil {
+		return err
+	}
+
+	legacyTestPath := filepath.Join("internal", "cli", strings.TrimSuffix(legacyName, ".go")+"_test.go")
+	currentTestPath := filepath.Join("internal", "cli", strings.TrimSuffix(currentName, ".go")+"_test.go")
+	return g.renameLegacyNovelFeatureFile(legacyTestPath, currentTestPath)
+}
+
+func (g *Generator) renameLegacyNovelFeatureFile(legacyPath, currentPath string) error {
+	legacyAbs := filepath.Join(g.OutputDir, legacyPath)
+	if _, err := os.Stat(legacyAbs); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("checking legacy novel feature stub %s: %w", legacyPath, err)
+	}
+
+	currentAbs := filepath.Join(g.OutputDir, currentPath)
+	if _, err := os.Stat(currentAbs); err == nil {
+		fmt.Fprintf(os.Stderr, "warning: legacy novel feature stub %s still exists alongside %s; remove the legacy file to avoid duplicate build-tagged commands\n", legacyPath, currentPath)
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("checking novel feature stub %s: %w", currentPath, err)
+	}
+
+	if err := os.Rename(legacyAbs, currentAbs); err != nil {
+		return fmt.Errorf("renaming legacy novel feature stub %s to %s: %w", legacyPath, currentPath, err)
+	}
+	return nil
 }
 
 func (g *Generator) novelFeatureStubExistingFileConstructorStatus(parts []string) (bool, bool) {
@@ -308,7 +399,16 @@ func sortedNovelChildren(node *novelFeatureStubNode) []*novelFeatureStubNode {
 	return out
 }
 
+var novelFeatureArgumentHintRE = regexp.MustCompile(`\[[^\[\]\r\n]+\]|<[^<>\r\n]+>`)
+
 func novelFeatureCommandParts(command string) []string {
+	// Shell composition describes a workflow, not one runnable Cobra command.
+	// Pipes inside argument hints denote alternatives, not shell composition.
+	chainInput := novelFeatureArgumentHintRE.ReplaceAllString(command, "argument")
+	segments, err := shellargs.SplitChain(chainInput)
+	if err != nil || len(segments) != 1 || segments[0].Text != strings.TrimSpace(chainInput) {
+		return nil
+	}
 	parts := make([]string, 0)
 	for token := range strings.FieldsSeq(strings.ToLower(command)) {
 		token = strings.Trim(token, `"'`)
@@ -317,6 +417,9 @@ func novelFeatureCommandParts(command string) []string {
 		}
 		if strings.HasPrefix(token, "-") || novelFeatureTokenIsPositional(token) {
 			break
+		}
+		if strings.ContainsAny(token, "|&;>") {
+			return nil
 		}
 		parts = append(parts, toKebab(token))
 	}
@@ -368,15 +471,10 @@ func novelFeatureUse(segment, command string) string {
 	return strings.Join(append([]string{segment}, positional...), " ")
 }
 
+// Group is a README and SKILL theme heading shared by unrelated parents, so it
+// is not a command description.
 func novelFeatureParentShort(node *novelFeatureStubNode) string {
-	// Only called from the else-if len(node.children) > 0 branch, so children
-	// is always non-empty here.
-	children := sortedNovelChildren(node)
-	leafNames := make([]string, 0, len(children))
-	for _, child := range children {
-		leafNames = append(leafNames, child.segment)
-	}
-	return fmt.Sprintf("%s subcommands: %s", node.segment, strings.Join(leafNames, ", "))
+	return "Work with " + strings.ReplaceAll(node.segment, "-", " ")
 }
 
 func novelFeatureStubIdent(parts []string) string {
@@ -384,6 +482,10 @@ func novelFeatureStubIdent(parts []string) string {
 }
 
 func novelFeatureStubFileName(parts []string) string {
+	return safeResourceFileStem(strings.TrimSuffix(novelFeatureStubLegacyFileName(parts), ".go")) + ".go"
+}
+
+func novelFeatureStubLegacyFileName(parts []string) string {
 	safeParts := make([]string, 0, len(parts))
 	for _, part := range parts {
 		if part == "" {
@@ -399,18 +501,61 @@ func novelFeatureStubFileName(parts []string) string {
 
 func novelFeatureReadOnly(feature NovelFeature) bool {
 	text := strings.ToLower(strings.Join([]string{
+		feature.Name,
+		feature.Command,
 		feature.Description,
+		feature.Rationale,
 		feature.WhyItMatters,
 	}, " "))
 	words := strings.FieldsFunc(text, func(r rune) bool {
 		return r < 'a' || r > 'z'
 	})
-	for _, verb := range []string{"create", "call", "run", "delete", "replay", "define", "batch"} {
-		if slices.Contains(words, verb) {
+	for _, word := range []string{
+		"add", "adds", "adding",
+		"archive", "archives", "archiving",
+		"buy", "buys", "buying",
+		"cancel", "cancels", "canceling", "cancelling",
+		"create", "creates", "creating",
+		"delete", "deletes", "deleting",
+		"dial", "dials", "dialing",
+		"invite", "invites", "inviting",
+		"place", "places", "placing",
+		"post", "posts", "posting",
+		"publish", "publishes", "publishing",
+		"purchase", "purchases", "purchasing",
+		"remove", "removes", "removing",
+		"restore", "restores", "restoring",
+		"replay", "replays", "replaying",
+		"run", "runs", "running",
+		"send", "sends", "sending",
+		"set", "sets", "setting",
+		"submit", "submits", "submitting",
+		"transfer", "transfers", "transferring",
+		"trigger", "triggers", "triggering",
+		"update", "updates", "updating",
+	} {
+		if slices.Contains(words, word) {
 			return false
 		}
 	}
-	return true
+
+	for _, phrase := range []string{
+		"read only",
+		"read-only",
+		"local store",
+		"local sqlite",
+		"sqlite store",
+		"local cache",
+		"cached data",
+		"local ledger",
+		"without mutating",
+		"does not mutate",
+	} {
+		if strings.Contains(text, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 func novelFeatureFlags(feature NovelFeature, commandPath []string, apiName string) []novelFeatureFlagRender {
@@ -495,10 +640,9 @@ func novelFeatureFlags(feature NovelFeature, commandPath []string, apiName strin
 	return flags
 }
 
-// novelFeatureExample returns the prefix-stripped runnable form of the
-// feature's research example, suitable for a Cobra Example field. Empty when
-// the feature has no example or the example yields no tokens after stripping
-// the binary/command-path prefix.
+// novelFeatureExample returns a complete invocation suitable for a Cobra
+// Example field. Empty when the feature has no example or the example yields
+// no arguments after stripping an existing binary/command-path prefix.
 func novelFeatureExample(feature NovelFeature, commandPath []string, apiName string) string {
 	if strings.TrimSpace(feature.Example) == "" {
 		return ""
@@ -508,7 +652,30 @@ func novelFeatureExample(feature NovelFeature, commandPath []string, apiName str
 		return ""
 	}
 	tokens = dropNovelFeatureExamplePrefix(tokens, commandPath, apiName)
-	return strings.Join(tokens, " ")
+	if len(tokens) == 0 {
+		return ""
+	}
+	invocation := make([]string, 0, 1+len(commandPath)+len(tokens))
+	invocation = append(invocation, naming.CLI(apiName))
+	invocation = append(invocation, commandPath...)
+	invocation = append(invocation, tokens...)
+	return "  " + shellargs.Join(invocation)
+}
+
+func novelFeatureParentExample(children []novelFeatureChildRender, apiName string) string {
+	if len(children) == 0 {
+		return ""
+	}
+	for _, child := range children {
+		if strings.TrimSpace(child.Example) != "" {
+			return child.Example
+		}
+	}
+	if strings.TrimSpace(children[0].CommandPath) == "" {
+		return ""
+	}
+	invocation := append([]string{naming.CLI(apiName)}, strings.Fields(children[0].CommandPath)...)
+	return "  " + shellargs.Join(invocation)
 }
 
 func dropNovelFeatureExamplePrefix(tokens []string, commandPath []string, apiName string) []string {

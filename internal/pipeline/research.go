@@ -15,8 +15,6 @@ import (
 	"strings"
 	"time"
 
-	catalogfs "github.com/mvanhorn/cli-printing-press/v4/catalog"
-	"github.com/mvanhorn/cli-printing-press/v4/internal/catalog"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/llm"
 )
 
@@ -42,15 +40,29 @@ type ResearchResult struct {
 	// Narrative holds LLM-authored prose for README and SKILL.md rendering.
 	// Optional: templates fall back to generic content when absent. Populated
 	// during the absorb phase alongside NovelFeatures.
-	Narrative *ReadmeNarrative `json:"narrative,omitempty"`
+	Narrative          *ReadmeNarrative `json:"narrative,omitempty"`
+	Homepage           string           `json:"homepage,omitempty"`
+	DataSources        []DataSource     `json:"data_sources,omitempty"`
+	dataSourceWarnings []string
+	// Verify is an optional hint for verify's data-pipeline sync probe.
+	// A manifest VerifySyncResource overrides SyncResource. Exclude lists combine.
+	Verify *ResearchVerify `json:"verify,omitempty"`
+}
+
+// ResearchVerify names the sync resource verify may probe, and resources
+// that probe must not choose. Both are optional.
+type ResearchVerify struct {
+	SyncResource string   `json:"sync_resource,omitempty"`
+	SyncExclude  []string `json:"sync_exclude,omitempty"`
 }
 
 func (r *ResearchResult) UnmarshalJSON(data []byte) error {
 	type researchResultAlias ResearchResult
 	var decoded struct {
 		*researchResultAlias
-		Gaps     flexibleResearchStrings `json:"gaps"`
-		Patterns flexibleResearchStrings `json:"patterns"`
+		Gaps        flexibleResearchStrings `json:"gaps"`
+		Patterns    flexibleResearchStrings `json:"patterns"`
+		DataSources json.RawMessage         `json:"data_sources"`
 	}
 	decoded.researchResultAlias = (*researchResultAlias)(r)
 	if err := json.Unmarshal(data, &decoded); err != nil {
@@ -58,7 +70,12 @@ func (r *ResearchResult) UnmarshalJSON(data []byte) error {
 	}
 	r.Gaps = []string(decoded.Gaps)
 	r.Patterns = []string(decoded.Patterns)
+	r.DataSources, r.dataSourceWarnings = decodeResearchDataSources(decoded.DataSources)
 	return nil
+}
+
+func (r *ResearchResult) DataSourceWarnings() []string {
+	return r.dataSourceWarnings
 }
 
 type flexibleResearchStrings []string
@@ -249,28 +266,17 @@ type Alternative struct {
 }
 
 // RunResearch executes the research phase for an API.
-// It checks the catalog for known alternatives, then optionally
-// queries the GitHub API for additional CLI tools.
+// It queries the GitHub API for CLI tools and summarizes the competitive surface.
 func RunResearch(apiName, pipelineDir string) (*ResearchResult, error) {
 	result := &ResearchResult{
 		APIName:      apiName,
 		ResearchedAt: time.Now(),
 	}
 
-	// Step 1: Check catalog for known alternatives
-	catalogAlts := loadCatalogAlternatives(apiName)
-	for _, alt := range catalogAlts {
-		result.Alternatives = append(result.Alternatives, Alternative{
-			Name:     alt.Name,
-			URL:      alt.URL,
-			Language: alt.Language,
-		})
-	}
-
-	// Step 2: Search GitHub for "<api-name> cli" repos
+	// Search GitHub for "<api-name> cli" repos.
 	ghAlts, err := searchGitHubCLIs(apiName)
 	if err != nil {
-		// Non-fatal: log and continue with catalog-only results
+		// Non-fatal: log and continue with an empty alternative list.
 		fmt.Fprintf(os.Stderr, "warning: GitHub search failed: %v\n", err)
 	} else {
 		result.Alternatives = append(result.Alternatives, ghAlts...)
@@ -349,6 +355,37 @@ func LoadResearch(pipelineDir string) (*ResearchResult, error) {
 		return nil, err
 	}
 	return decodeResearch(data)
+}
+
+// loadResearchNearDir reads research.json from dir. When that file is
+// absent, it reads the parent directory: the run root holds research.json,
+// and callers have also passed the research subdirectory one level down.
+// A file that is present but unreadable or unparseable is an error; the
+// parent is not consulted.
+func loadResearchNearDir(dir string) (*ResearchResult, error) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return nil, fmt.Errorf("research directory is empty")
+	}
+	research, err := LoadResearch(dir)
+	if err == nil {
+		return research, nil
+	}
+	if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("loading research.json in %s: %w", dir, err)
+	}
+	parent := filepath.Dir(filepath.Clean(dir))
+	if filepath.Clean(parent) == filepath.Clean(dir) {
+		return nil, fmt.Errorf("research.json not found in %s", dir)
+	}
+	parentResearch, parentErr := LoadResearch(parent)
+	if parentErr == nil {
+		return parentResearch, nil
+	}
+	if os.IsNotExist(parentErr) {
+		return nil, fmt.Errorf("research.json not found in %s or %s", dir, parent)
+	}
+	return nil, fmt.Errorf("research.json not found in %s; loading %s: %w", dir, parent, parentErr)
 }
 
 func decodeResearch(data []byte) (*ResearchResult, error) {
@@ -435,14 +472,6 @@ func SourcesForREADME(r *ResearchResult) []ReadmeSource {
 		return sources[i].Stars > sources[j].Stars
 	})
 	return sources
-}
-
-func loadCatalogAlternatives(apiName string) []catalog.KnownAlt {
-	entry, err := catalog.LookupFS(catalogfs.FS, apiName)
-	if err != nil {
-		return nil
-	}
-	return entry.KnownAlternatives
 }
 
 // ghSearchResponse models the GitHub search API response.

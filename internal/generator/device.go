@@ -117,11 +117,12 @@ func (g *DeviceGenerator) Generate() error {
 		"README.md": deviceReadmeTemplate,
 		"SKILL.md":  deviceSkillTemplate,
 		// Standard publish artifacts the public library's completeness verifier
-		// expects. LICENSE/NOTICE/.goreleaser.yaml are shared with the HTTP
-		// generator; AGENTS.md uses a device-aware variant (no auth/sync/SQL).
+		// expects. LICENSE/NOTICE/.goreleaser.yaml/.gitignore are shared with
+		// the HTTP generator; AGENTS.md uses a device-aware variant (no auth/sync/SQL).
 		"LICENSE":          "LICENSE.tmpl",
 		"NOTICE":           "NOTICE.tmpl",
 		".goreleaser.yaml": "goreleaser.yaml.tmpl",
+		".gitignore":       "gitignore.tmpl",
 		"AGENTS.md":        "agents_device.md.tmpl",
 		// Claude Code auto-loads CLAUDE.md, not AGENTS.md (codex/agy read AGENTS.md
 		// natively). Emit a CLAUDE.md that just imports it so a Claude session in the
@@ -131,8 +132,10 @@ func (g *DeviceGenerator) Generate() error {
 		// API-agnostic cobratree walker. The walker respects mcp:read-only and
 		// mcp:hidden annotations, so each device CLI's own commands decide what an
 		// agent can reach. The MCP binary execs the companion CLI (no BLE/CGO).
-		filepath.Join("cmd", data.MCPName, "main.go"): deviceMCPMainTemplate,
-		filepath.Join("internal", "mcp", "tools.go"):  deviceMCPToolsTemplate,
+		filepath.Join("cmd", data.MCPName, "main.go"):              deviceMCPMainTemplate,
+		filepath.Join("internal", "mcp", "tools.go"):               deviceMCPToolsTemplate,
+		filepath.Join("internal", "mcp", "bound", "bound.go"):      "mcp_bound.go.tmpl",
+		filepath.Join("internal", "mcp", "bound", "bound_test.go"): "mcp_bound_test.go.tmpl",
 	}
 	// The cobratree walker is API-agnostic and shared with the HTTP generator;
 	// single-source the file set. device files are keyed output->template, so
@@ -163,6 +166,9 @@ func (g *DeviceGenerator) Generate() error {
 func (g *DeviceGenerator) Validate() error {
 	if _, err := runCommand(g.OutputDir, qualityGateTimeout, "go", "mod", "tidy"); err != nil {
 		return fmt.Errorf("go mod tidy: %w", err)
+	}
+	if _, err := runCommand(g.OutputDir, qualityGateTimeout, "go", "test", "-count=1", "./..."); err != nil {
+		return fmt.Errorf("go test ./...: %w", err)
 	}
 	if _, err := runCommand(g.OutputDir, qualityGateTimeout, "go", "build", "./..."); err != nil {
 		return fmt.Errorf("go build ./...: %w", err)
@@ -255,7 +261,7 @@ func (g *DeviceGenerator) templateData() deviceTemplateData {
 		HasSession:      g.Spec.Session.Mode == devicespec.SessionModeOptional || g.Spec.Session.Mode == devicespec.SessionModeRequired,
 		SessionRequired: g.Spec.Session.Mode == devicespec.SessionModeRequired,
 		HasStore:        hasStore,
-		// Device specs carry no catalog category, so the canonical install block
+		// Device specs carry no public-library category, so the canonical install block
 		// uses the category-agnostic installer path — matching what the verify-skill
 		// canonical-sections check expects (CanonicalSkillInstallSection(name, "")).
 		InstallSection: CanonicalSkillInstallSection(name, ""),
@@ -286,7 +292,9 @@ func deviceCommandCallable(command devicespec.DeviceCommand) bool {
 
 func (g *DeviceGenerator) render(relPath, tmplText string, data deviceTemplateData) error {
 	tmpl, err := template.New(relPath).Funcs(template.FuncMap{
-		"quote": func(value string) string { return fmt.Sprintf("%q", value) },
+		"quote":              func(value string) string { return fmt.Sprintf("%q", value) },
+		"goDirectiveVersion": resolveCurrentGoDirectiveVersion,
+		"goToolchainVersion": resolveCurrentGoToolchainVersion,
 	}).Parse(tmplText)
 	if err != nil {
 		return fmt.Errorf("parse %s template: %w", relPath, err)
@@ -308,11 +316,15 @@ func (g *DeviceGenerator) renderEmbedded(relPath, tmplName string, data deviceTe
 		return fmt.Errorf("read %s template: %w", tmplName, err)
 	}
 	tmpl, err := template.New(tmplName).Funcs(template.FuncMap{
-		"currentYear":      func() string { return strconv.Itoa(time.Now().Year()) },
-		"copyrightHolder":  func() string { return "contributors" },
-		"envPrefix":        naming.EnvPrefix,
-		"modulePath":       func() string { return naming.CLI(g.Spec.Name) },
-		"yamlDoubleQuoted": yamlDoubleQuoted,
+		"currentYear":                    func() string { return strconv.Itoa(time.Now().Year()) },
+		"copyrightHolder":                func() string { return "contributors" },
+		"envPrefix":                      naming.EnvPrefix,
+		"mcpBlockedDestinationFlagNames": mcpBlockedDestinationFlagNames,
+		"mcpBlockedInputFlagNames":       mcpBlockedInputFlagNames,
+		"modulePath":                     func() string { return naming.CLI(g.Spec.Name) },
+		"cliName":                        naming.CLI,
+		"mcpName":                        naming.MCP,
+		"yamlDoubleQuoted":               yamlDoubleQuoted,
 	}).Parse(string(content))
 	if err != nil {
 		return fmt.Errorf("parse %s template: %w", tmplName, err)
@@ -330,12 +342,12 @@ func (g *DeviceGenerator) renderEmbedded(relPath, tmplName string, data deviceTe
 
 const deviceGoModTemplate = `module {{.ModulePath}}
 
-go 1.26
+go {{goDirectiveVersion}}
 
-toolchain go1.26.4
+toolchain {{goToolchainVersion}}
 
 require (
-	github.com/mark3labs/mcp-go v0.47.0
+	github.com/mark3labs/mcp-go v0.57.0
 	github.com/spf13/cobra v1.9.1
 	tinygo.org/x/bluetooth v0.15.0
 )
@@ -346,6 +358,7 @@ require golang.org/x/sys v0.46.0 // indirect
 `
 
 const deviceMainTemplate = `// Copyright {{.CurrentYear}}. Licensed under Apache-2.0. See LICENSE.
+// Code generated by CLI Printing Press. DO NOT EDIT.
 // Generated by CLI Printing Press (https://github.com/mvanhorn/cli-printing-press). DO NOT EDIT.
 
 package main
@@ -364,6 +377,7 @@ func main() {
 `
 
 const deviceRootTemplate = `// Copyright {{.CurrentYear}}. Licensed under Apache-2.0. See LICENSE.
+// Code generated by CLI Printing Press. DO NOT EDIT.
 // Generated by CLI Printing Press (https://github.com/mvanhorn/cli-printing-press). DO NOT EDIT.
 
 package cli
@@ -402,17 +416,21 @@ func deviceTransport(flags *rootFlags) device.Transport {
 	return device.NewReplayTransport()
 }
 
-// novelCommands is an optional hook for hand-authored commands. It is nil by
-// default (no extra commands). To extend this CLI WITHOUT editing generated
-// files, add a file in package cli — it is preserved across regeneration — that
-// sets this var from an init function:
+// novelCommandHooks are optional hooks for hand-authored commands. To extend
+// this CLI WITHOUT editing generated files, add a file in package cli — it is
+// preserved across regeneration — that registers a hook from init. Hooks are
+// additive, so independent extensions cannot replace one another:
 //
 //	func init() {
-//		novelCommands = func(root *cobra.Command, flags *rootFlags) {
+//		registerNovelCommand(func(root *cobra.Command, flags *rootFlags) {
 //			root.AddCommand(newMyCmd(flags))
-//		}
+//		})
 //	}
-var novelCommands func(root *cobra.Command, flags *rootFlags)
+var novelCommandHooks []func(root *cobra.Command, flags *rootFlags)
+
+func registerNovelCommand(hook func(root *cobra.Command, flags *rootFlags)) {
+	novelCommandHooks = append(novelCommandHooks, hook)
+}
 
 func RootCmd() *cobra.Command {
 	var flags rootFlags
@@ -464,8 +482,8 @@ func newRootCmd(flags *rootFlags) *cobra.Command {
 {{- range .Commands}}
 	rootCmd.AddCommand(newDeviceCommandCmd(flags, device.CommandDefinition{Name: {{quote .Name}}, CharacteristicUUID: {{quote .CharacteristicUUID}}, Safety: {{quote .Safety}}, ValidationStatus: {{quote .ValidationStatus}}, PayloadHex: {{quote .PayloadHex}}, Parameters: []string{ {{- range .Parameters}}{{quote .}}, {{- end}} }}))
 {{- end}}
-	if novelCommands != nil {
-		novelCommands(rootCmd, flags)
+	for _, hook := range novelCommandHooks {
+		hook(rootCmd, flags)
 	}
 	return rootCmd
 }
@@ -960,6 +978,7 @@ func ExecuteWithContext(ctx context.Context) error {
 `
 
 const deviceSpecTemplate = `// Copyright {{.CurrentYear}}. Licensed under Apache-2.0. See LICENSE.
+// Code generated by CLI Printing Press. DO NOT EDIT.
 // Generated by CLI Printing Press (https://github.com/mvanhorn/cli-printing-press). DO NOT EDIT.
 
 package device
@@ -1058,6 +1077,7 @@ func Capabilities() CapabilitySummary {
 `
 
 const deviceTransportTemplate = `// Copyright {{.CurrentYear}}. Licensed under Apache-2.0. See LICENSE.
+// Code generated by CLI Printing Press. DO NOT EDIT.
 // Generated by CLI Printing Press (https://github.com/mvanhorn/cli-printing-press). DO NOT EDIT.
 
 package device
@@ -1156,6 +1176,7 @@ func commandNoopReason(verifyNoop bool) string {
 // pure-Go stub (deviceBLEStubTemplate) provide newBLEBackend + liveCompiled, so
 // the default build links no BLE stack and stays CGO-free.
 const deviceBLETemplate = `// Copyright {{.CurrentYear}}. Licensed under Apache-2.0. See LICENSE.
+// Code generated by CLI Printing Press. DO NOT EDIT.
 // Generated by CLI Printing Press (https://github.com/mvanhorn/cli-printing-press). DO NOT EDIT.
 
 package device
@@ -1246,6 +1267,7 @@ var telemetrySnapshot func(ctx context.Context, link Link) ([]byte, error)
 const deviceBLELiveTemplate = `//go:build ble_live
 
 // Copyright {{.CurrentYear}}. Licensed under Apache-2.0. See LICENSE.
+// Code generated by CLI Printing Press. DO NOT EDIT.
 // Generated by CLI Printing Press (https://github.com/mvanhorn/cli-printing-press). DO NOT EDIT.
 //
 // Live BLE backend: binds the device-neutral bleBackend/Link seam to a real
@@ -1504,6 +1526,7 @@ func normalizeUUID(u string) string {
 const deviceBLEStubTemplate = `//go:build !ble_live
 
 // Copyright {{.CurrentYear}}. Licensed under Apache-2.0. See LICENSE.
+// Code generated by CLI Printing Press. DO NOT EDIT.
 // Generated by CLI Printing Press (https://github.com/mvanhorn/cli-printing-press). DO NOT EDIT.
 //
 // Default pure-Go build: no BLE stack is linked, so the binary builds without
@@ -1527,6 +1550,7 @@ func newBLEBackend() (bleBackend, error) {
 // source characteristic and surfaces raw hex (Tier-1); structured decode and
 // notify-based telemetry are the codec's job (see DeviceCodec).
 const deviceLiveTemplate = `// Copyright {{.CurrentYear}}. Licensed under Apache-2.0. See LICENSE.
+// Code generated by CLI Printing Press. DO NOT EDIT.
 // Generated by CLI Printing Press (https://github.com/mvanhorn/cli-printing-press). DO NOT EDIT.
 
 package device
@@ -1755,6 +1779,7 @@ func sortByRSSI(adverts []Advert) {
 // backend. It needs no hardware and no build tag, so the printed CLI's own
 // go test proves its generic live transport works.
 const deviceLiveTestTemplate = `// Copyright {{.CurrentYear}}. Licensed under Apache-2.0. See LICENSE.
+// Code generated by CLI Printing Press. DO NOT EDIT.
 // Generated by CLI Printing Press (https://github.com/mvanhorn/cli-printing-press). DO NOT EDIT.
 
 package device
@@ -2004,6 +2029,7 @@ func TestLiveTransportParameterizedCommandRequiresCodec(t *testing.T) {
 `
 
 const deviceSessionTemplate = `// Copyright {{.CurrentYear}}. Licensed under Apache-2.0. See LICENSE.
+// Code generated by CLI Printing Press. DO NOT EDIT.
 // Generated by CLI Printing Press (https://github.com/mvanhorn/cli-printing-press). DO NOT EDIT.
 
 package device
@@ -2268,6 +2294,7 @@ func sanitizePipeName(value string) string {
 `
 
 const deviceStoreTemplate = `// Copyright {{.CurrentYear}}. Licensed under Apache-2.0. See LICENSE.
+// Code generated by CLI Printing Press. DO NOT EDIT.
 // Generated by CLI Printing Press (https://github.com/mvanhorn/cli-printing-press). DO NOT EDIT.
 
 package device
@@ -2528,6 +2555,7 @@ Use ` + "`{{.CLIName}} capabilities --json`" + ` to inspect callable and withhel
 `
 
 const deviceMCPMainTemplate = `// Copyright {{.CurrentYear}}. Licensed under Apache-2.0. See LICENSE.
+// Code generated by CLI Printing Press. DO NOT EDIT.
 // Generated by CLI Printing Press (https://github.com/mvanhorn/cli-printing-press). DO NOT EDIT.
 
 package main
@@ -2558,19 +2586,20 @@ func main() {
 `
 
 const deviceMCPToolsTemplate = `// Copyright {{.CurrentYear}}. Licensed under Apache-2.0. See LICENSE.
+// Code generated by CLI Printing Press. DO NOT EDIT.
 // Generated by CLI Printing Press (https://github.com/mvanhorn/cli-printing-press). DO NOT EDIT.
 
 package mcp
 
 import (
 	"context"
-	"encoding/json"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 
 	"{{.ModulePath}}/internal/cli"
 	"{{.ModulePath}}/internal/device"
+	"{{.ModulePath}}/internal/mcp/bound"
 	"{{.ModulePath}}/internal/mcp/cobratree"
 )
 
@@ -2588,14 +2617,14 @@ func RegisterTools(s *server.MCPServer) {
 		),
 		handleContext,
 	)
-	cobratree.RegisterAll(s, cli.RootCmd(), cobratree.SiblingCLIPath)
+	cobratree.RegisterAll(s, cli.RootCmd(), cobratree.CachedSiblingCLIPath)
 }
 
 func handleContext(_ context.Context, _ mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
-	data, err := json.MarshalIndent(device.Capabilities(), "", "  ")
+	text, err := bound.JSON(device.Capabilities())
 	if err != nil {
 		return mcplib.NewToolResultError(err.Error()), nil
 	}
-	return mcplib.NewToolResultText(string(data)), nil
+	return mcplib.NewToolResultText(text), nil
 }
 `

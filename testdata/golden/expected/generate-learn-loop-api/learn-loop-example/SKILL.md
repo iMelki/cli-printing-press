@@ -46,6 +46,8 @@ scripts/verify-learn-purity.sh gate cannot trip on this fixture.
 
 Do not activate this CLI for requests that require creating, updating, deleting, publishing, commenting, upvoting, inviting, ordering, sending messages, booking, purchasing, or changing remote state. This printed CLI exposes read-only commands for inspection, export, sync, and analysis.
 
+`--ca-cert`, `LEARN_LOOP_EXAMPLE_CA_CERT`, or `ca_cert` adds a PEM CA bundle to the system trust roots. `--tls-server-name`, `LEARN_LOOP_EXAMPLE_TLS_SERVER_NAME`, or `tls_server_name` is the name checked against the certificate. Precedence is flag, then environment, then the config file. A config file other users can change does not supply these settings. `doctor` reports the trust in use and names the setting that fixes a chain or hostname failure.
+
 ## Command Reference
 
 **games** — Top-level games resource. The list endpoint populates the generic resources table; rows carry a `game_key` field that the walker's leagues endpoint extracts for child fan-out.
@@ -65,14 +67,14 @@ When you know what you want to do but not which command does it, ask the CLI dir
 learn-loop-example-pp-cli which "<capability in your own words>"
 ```
 
-`which` resolves a natural-language capability query to the best matching command from this CLI's curated feature index. Exit code `0` means at least one match; exit code `2` means no confident match — fall back to `--help` or use a narrower query.
+`which` resolves a natural-language capability query to the best matching runnable command. Curated features and promoted commands keep their descriptions as ranking boosts, and an exact command path or name outranks a fuzzy match. Exit code `0` means at least one match; exit code `2` means no confident match — fall back to `--help` or use a narrower query. `--json` (and other machine formats) keep that exit-2 contract and write `{"matches":[]}` on stdout so agents can inspect the envelope without treating a miss as success.
 
 ## Auth Setup
 
 Run `learn-loop-example-pp-cli auth setup` for the URL and steps to obtain a token (add `--launch` to open the URL). Then store it:
 
 ```bash
-learn-loop-example-pp-cli auth set-token YOUR_TOKEN_HERE
+echo "$TOKEN" | learn-loop-example-pp-cli auth set-token
 ```
 
 Or set `LEARN_LOOP_TOKEN` as an environment variable.
@@ -81,15 +83,22 @@ Run `learn-loop-example-pp-cli doctor` to verify setup.
 
 ## Agent Mode
 
-Add `--agent` to any command. Expands to: `--json --compact --no-input --no-color --yes`.
+Add `--agent` to any command. Expands to: `--json --compact --no-input --no-color`.
+
+Global format flags share one contract on promoted, novel, sync, and `--deliver` paths:
+
+- `--json` — one JSON document on stdout (sync progress events go to stderr)
+- `--compact` — keep identity/status/timestamp fields; does not change the document vs stream shape
+- `--csv` / `--plain` — tabular rows (collection envelopes unwrap to the row array). `--csv` prefixes `'` on a cell or header key that starts with `=`, `+`, `-`, `@`, tab, CR, or LF (fullwidth `＝＋－＠` too) so a spreadsheet does not run it as a formula; a plain signed number such as `-5` or `+2.5e3` is unchanged.
+- `--quiet` — one identity value per row, no envelope
 
 - **Pipeable** — JSON on stdout, errors on stderr
 - **Filterable** — `--select` keeps a subset of fields. Dotted paths descend into nested structures; arrays traverse element-wise. Critical for keeping context small on verbose APIs:
 
   ```bash
-  learn-loop-example-pp-cli games --agent --select id,name,status
+  learn-loop-example-pp-cli games --agent
   ```
-- **Previewable** — `--dry-run` shows the request without sending
+- **Previewable** — `--dry-run` shows the request without sending. A completed dry run exits 0 with `"success": true` and `"dry_run": true` and no HTTP `status`; validation failures still exit non-zero with `"success": false`.
 - **Offline-friendly** — sync/search commands can use the local SQLite store when available
 - **Non-interactive** — never prompts, every input is a flag
 - **Read-only** — do not use this CLI for create, update, delete, publish, comment, upvote, invite, order, send, or other mutating requests
@@ -106,6 +115,8 @@ Commands that read from the local store or the API wrap output in a provenance e
 ```
 
 Parse `.results` for data and `.meta.source` to know whether it's live or local. A human-readable `N results (live)` summary is printed to stderr only when stdout is a terminal AND no machine-format flag (`--json`, `--csv`, `--compact`, `--quiet`, `--plain`, `--select`) is set — piped/agent consumers and explicit-format runs get pure JSON on stdout.
+
+On a single list page, `meta.count` is the response `count` when that field is a non-negative integer, and the collection total otherwise. When the response has both a page-size `count` and a separate total, `meta.count` stays the page size and `meta.total_count` is that total. `meta.total_count` stays unset when the response has only one of them.
 
 ## Paths and state
 
@@ -134,166 +145,15 @@ Agents should treat the CLI's path resolver as part of the runtime contract:
 
 Fleet precedence: an inherited per-kind env var overrides an explicit `--home` for that kind. Use `LEARN_LOOP_EXAMPLE_HOME` or per-kind vars as durable fleet levers, and use `--home` only for a single invocation. Relocation is not reversible by unsetting env vars; move files manually before clearing `LEARN_LOOP_EXAMPLE_HOME`, or `doctor` will not find credentials left under the former root.
 
+Local data is unencrypted and relies on OS account permissions plus disk encryption. Reads in the default `--data-source auto` mode are written to the SQLite store; GET responses are cached for five minutes under the cache dir. `local-data purge` previews what it would erase (store files, response cache, learn journal) and deletes only with `--yes`; it is not exposed over MCP. `LEARN_LOOP_EXAMPLE_NO_LOCAL_DATA=1` disables the response cache and store writes, turns `auto` reads into live reads, and blocks `sync` and `workflow archive`; `--data-source local` still reads an existing store, and `LEARN_LOOP_EXAMPLE_DATA_SOURCE` sets the `--data-source` default.
+
 ## Automatic learning
 
-This CLI ships a self-learning loop: agents `recall` before doing discovery walks, fire `teach` in the background after answering, and record playbooks when discovery is expensive. Repeat questions skip discovery; structurally similar questions get answered via entity substitution; a `playbook amend` call lets future-you fix observed CLI gotchas.
+This CLI journals every invocation and learns from it: `recall` returns stored answers, playbooks, and auto-derived candidates; `teach` records your final answer. Pass the user's question to `learn-loop-example-pp-cli recall --agent` before discovery as an argv or MCP argument, never spliced into shell text, and `teach` the answer afterward.
 
-### Step 1: `recall` before any discovery
+Read [references/automatic-learning.md](references/automatic-learning.md) before you act on a `recall` response, run `teach`, `teach-playbook`, `playbook amend`, or `learnings confirm`/`reject`, or answer a question about this CLI's learnings. It holds the recall envelope, the decision tree, warning meanings, the teach and playbook contracts, and PII rules. If the file is missing, `learn-loop-example-pp-cli agent-context` carries the core rules under `learn_protocol`.
 
-Before list/search/drill commands on a new user question, run:
-
-```bash
-learn-loop-example-pp-cli recall "<user's question>" --agent
-```
-
-The response envelope:
-
-```json
-{
-  "query": "...",
-  "normalized": "<normalized form>",
-  "query_entities": ["..."],
-  "found": true | false,
-  "match_score": 0.0,
-  "results": [
-    { "resource_id": "...", "resource_type": "...", "venue": "...",
-      "confidence": 2, "entity_match": "exact|partial|unknown",
-      "source": "taught|preseed|pattern", "warnings": ["..."] }
-  ],
-  "mismatches": [ /* only when --debug-mismatches */ ],
-  "warnings": [ /* top-level */ ],
-  "playbook": {
-    "query_family": "...",
-    "playbook": {
-      "steps": [ { "cmd": "<command with {slot} substitution>", "purpose": "..." } ],
-      "entity_slots": ["$ENTITY"],
-      "expected_tool_calls": 3
-    },
-    "slots_resolved": { "$ENTITY": { "token": "<live token>", "canonical": "<canonical>" } },
-    "notes": "<workarounds + gotchas for this query family>"
-  },
-  "notes": "<duplicate surface for non-playbook callers>"
-}
-```
-
-### Step 2: six-branch decision tree
-
-Read `playbook`, `notes`, `results[0]`, and warnings in that order:
-
-```
-if Playbook present:
-    -> READ Playbook.notes verbatim FIRST (workarounds + gotchas the CLI surface doesn't expose)
-    -> replay Playbook.steps in order, substituting Playbook.slots_resolved entries
-       for the entity slot tokens. If a step's slot is unresolved, fall back to
-       discovery for that step only.
-    -> the Playbook's expected_tool_calls is a budget; if you find yourself running
-       materially more, record the divergence via `learn-loop-example-pp-cli playbook amend`
-       at end-of-session.
-
-elif Notes present (no Playbook):
-    -> read Notes verbatim before any discovery step; they carry known gotchas
-       for this query family even when no structured choreography exists yet.
-
-elif Found AND Results[0].EntityMatch == "exact" AND Results[0].Confidence >= 2:
-    -> skip discovery; fetch live data for Results[*].ResourceID in parallel
-
-elif Found AND Results[0].EntityMatch == "partial":
-    -> candidate hint, NOT a hit; read the resource title to validate before trusting
-
-elif (any row in Mismatches[] when --debug-mismatches was passed):
-    -> treat as cold start; the stored learning is for a different entity
-       (different canonical resolved from query_entities)
-
-else:  // Found == false, no playbook, no notes
-    -> cold start; run discovery normally; teach the answer afterward AND record
-       a playbook + notes via `teach --playbook-file --playbook-notes-file` so the
-       next session of the same family is faster.
-```
-
-Playbook and Notes are orthogonal to the per-resource path. A recall response can carry both a Playbook AND a `Results[]` hit — use both: the Playbook tells you which choreography to run; the resource hits short-circuit specific steps. Default to skipping `mismatches`; pass `--debug-mismatches` only when investigating cold-start surprises.
-
-### Step 3: always read `warnings`
-
-- `low_confidence`: row exists at `confidence<2`. Treat as a hint, not a skip-discovery hit.
-- `resource_not_in_store`: the local store doesn't have the resource the learning points at. The match validator couldn't classify entities — direct-fetch and re-evaluate.
-- `cross_alias_match` (per-result): the row was taught under a different alias and matched the live query's canonical via `entity_lookups` (e.g., a "USA" teach satisfying a "United States" recall). Trust the resource_id.
-- `similar_shape_different_entity:<canonical>` (top-level): a structurally matching row exists but its canonical entity differs from the live query's. Treated as cold start; the warning carries the conflicting canonical as a hint, but the row is NOT promoted into Results.
-- `ambiguous_alias` (top-level): a single query entity resolved to multiple canonicals (e.g., "Cards" → Arizona Cardinals + St. Louis Cardinals). Surface the ambiguity from context before committing to a resource.
-- Top-level `no_learnings_for_query_family`: the table had no rows above the Jaccard floor. Pure cold start.
-
-### Step 4: `teach &` after finalizing your response
-
-After assembling your user-facing response containing resource IDs but BEFORE emitting it, fire the teach call in the background. Append a shell `&` so the call returns immediately and does not block the user-facing response:
-
-```bash
-learn-loop-example-pp-cli teach --query "<user's question>" --resource-type <type> --resource <id1> --resource <id2>
-# (append shell `&` to background it)
-```
-
-Silent on success. Errors only land in `teach.log` under the resolved state dir. Teach the **most specific** resource — if the user asked a broad question and you walked through parent records to find the specific answer, teach the leaf id, not the parent. The CLI uses seeded `entity_lookups` for cross-alias resolution at recall time, so a teach under one alias (e.g., "Niners") satisfies future queries under another alias (e.g., "49ers", "San Francisco") automatically.
-
-### Step 5: record a playbook when discovery took >5 calls
-
-If you ran more than 5 tool calls to answer the question AND you discovered workarounds the CLI didn't surface (silently-dropped flags, undocumented params, pagination tricks, payload gotchas), record them so the next session of the same query family skips that discovery. Prefer the **integrated one-call form** — record the resource learning and the playbook in the same `teach` invocation:
-
-```bash
-# Common case: record both the resource learning AND the playbook in one call.
-learn-loop-example-pp-cli teach \
-  --query "<user's question>" \
-  --resource <id> \
-  --playbook-file ~/playbooks/<shape>.json \
-  --playbook-notes-file ~/playbooks/<shape>-notes.md
-# (append shell `&` to background it)
-
-# Alternate: playbook-only (no resource to record alongside).
-learn-loop-example-pp-cli teach-playbook \
-  --query "<user's question>" \
-  --playbook-file ~/playbooks/<shape>.json \
-  --notes-file ~/playbooks/<shape>-notes.md
-```
-
-Playbook files are JSON with `steps`, `entity_slots`, `expected_tool_calls`. Notes files are markdown carrying the gotchas verbatim. On the integrated `teach` form, the playbook flags are optional — at least one of them must be set to upsert a playbook, but you can also omit them entirely for a resource-only teach. On the standalone `teach-playbook` form, at least one of `--playbook-file` and `--notes-file` must be set; both empty is rejected. Playbooks are keyed on the structural query family (entities stripped) so a recipe taught from one entity-shaped query applies to every other query of the same shape, with `slots_resolved` binding the live query's canonical at recall time.
-
-When you DO find a playbook on a future recall, treat it as ground truth: replay the steps with `slots_resolved` substitutions, skip the discovery that the choreography already documents, and read `notes` before any step.
-
-### Step 6: `playbook amend &` when your debug response identifies a correction
-
-If your debug-protocol response identifies a concrete correction the notes or playbook should know — a workaround, an undocumented endpoint shape, a stale field name, observed schema drift, an empty-payload fallback — fire `playbook amend` BEFORE emitting your user-facing response. Same fire-and-forget posture as `teach`.
-
-```bash
-learn-loop-example-pp-cli playbook amend \
-  --query "<exact recall query string>" \
-  --add-note "<your concrete correction>"
-# (append shell `&` to background it)
-```
-
-What counts as worth amending: a behavior you OBSERVED this session that future-you would benefit from knowing. Examples worth amending:
-
-- A workaround for a CLI surface that silently drops or misorders a flag.
-- An undocumented endpoint shape (response wrapped in `{meta, results}`, payload nested two levels deeper than the docs claim).
-- Observed schema drift (a field renamed, an index that shifted between seasons, a category label that the API now returns lower-cased).
-
-What does NOT belong in notes:
-
-- The year-specific or entity-specific answer to the user's question. That's the response, not a learning.
-- Per-team / per-athlete / per-row data the playbook already retrieves at runtime.
-- Statements that paraphrase what the existing notes already say.
-
-The amend command appends to the family's existing notes with a timestamped marker (`[amend YYYY-MM-DDTHH:MMZ]: <text>`). Multiple amends accumulate; the audit trail is visible. If no playbook exists yet for the family, amend creates a notes-only one (so cold-start corrections still land).
-
-#### PII discipline for amend notes
-
-`playbook amend` notes are designed to potentially flow upstream as shared knowledge in future versions of the Printing Press. Keep them clean of user-identifying content so the upstream-contribution path stays open without retroactive scrubbing:
-
-- **Do NOT embed** paths to user filesystems, personal API keys or tokens, user email addresses, user GitHub handles, or specific query histories tied to a single user.
-- **Acceptable**: endpoint shapes, undocumented field names, API gotchas, observed schema drift, workarounds for CLI surfaces, generalizable pagination or retry tactics.
-
-If a correction is only meaningful with user-specific context, it belongs in a personal note, not in the playbook amend.
-
-### Disabling learning
-
-- `--no-learn` on a single command short-circuits both `recall` and the `teach` write path. Use for deterministic agent flows or tests that must not be affected by accumulated learnings.
-- `LEARN_LOOP_EXAMPLE_NO_LEARN=true` in the environment globally disables the pipeline.
+Disable with `--no-learn` on one command or `LEARN_LOOP_EXAMPLE_NO_LEARN=true` for the environment.
 
 ## Agent Feedback
 
@@ -316,14 +176,14 @@ Every command accepts `--deliver <sink>`. The output goes to the named sink in a
 | Sink | Effect |
 |------|--------|
 | `stdout` | Default; write to stdout only |
-| `file:<path>` | Atomically write output to `<path>` (tmp + rename) |
-| `webhook:<url>` | POST the output body to the URL (`application/json` or `application/x-ndjson` when `--compact`) |
+| `file:<path>` | Atomically write output to `<path>` as a private 0600 file (exclusive randomly named temp in the destination directory, then rename; a planted symlink is not followed). Binary-response commands write decoded payload bytes (not the base64 JSON envelope) and print a small JSON receipt on stdout; `--json`/`--csv` do not refuse when this sink is set. |
+| `webhook:<url>` | POST the output body to the URL (`application/json`). Redirects are not followed; a 3xx response fails the delivery and the body is not sent to the `Location`. |
 
-Unknown schemes are refused with a structured error naming the supported set. Webhook failures return non-zero and log the URL + HTTP status on stderr.
+Unknown schemes are refused with a structured error naming the supported set. Webhook failures, including redirects, return non-zero and log the URL and HTTP status on stderr.
 
 ## Named Profiles
 
-A profile is a saved set of flag values, reused across invocations. Use it when a scheduled agent calls the same command every run with the same configuration - HeyGen's "Beacon" pattern.
+A profile is a saved set of flag values, reused across invocations. Use it when a scheduled or recurring agent reuses the same saved flags while providing different input each run.
 
 ```
 learn-loop-example-pp-cli profile save briefing --json
@@ -364,6 +224,8 @@ claude mcp add learn-loop-example-pp-mcp -- learn-loop-example-pp-mcp
 ```
 
 Verify: `claude mcp list`
+
+For a remote host, `learn-loop-example-pp-mcp --transport http` requires `LEARN_LOOP_EXAMPLE_MCP_HTTP_TOKEN` set to at least 32 characters (callers send `Authorization: Bearer <token>`; `openssl rand -hex 32` prints 64 hex characters and meets that minimum), binds `127.0.0.1:7777` by default, and needs `--tls-cert`/`--tls-key` for any non-loopback `--addr`. Requests with no `Origin` header are accepted. Loopback origins are accepted; any other `Origin` is refused unless listed in `LEARN_LOOP_EXAMPLE_MCP_HTTP_ALLOWED_ORIGINS` (comma-separated `scheme://host[:port]` values). Behind a same-machine reverse proxy (Tailscale Funnel, cloudflared), list its public hostnames in `LEARN_LOOP_EXAMPLE_MCP_HTTP_ALLOWED_HOSTS` (comma-separated bare hostnames) or every proxied request gets `403 invalid Host header`. `LEARN_LOOP_EXAMPLE_MCP_READ_ONLY=1` drops mirrored write commands (local-write commands that only touch the CLI's own learn store stay) and makes the raw execute tool refuse state-changing calls.
 
 ## Direct Use
 
