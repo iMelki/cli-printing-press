@@ -341,15 +341,16 @@ func (p *ProtectionObservation) UnmarshalJSON(data []byte) error {
 }
 
 type EndpointCluster struct {
-	Host          string       `json:"host,omitempty"`
-	Method        string       `json:"method"`
-	Path          string       `json:"path"`
-	Count         int          `json:"count"`
-	Statuses      []int        `json:"statuses,omitempty"`
-	ContentTypes  []string     `json:"content_types,omitempty"`
-	SizeClass     string       `json:"size_class,omitempty"`
-	RequestShape  ShapeSummary `json:"request_shape"`
-	ResponseShape ShapeSummary `json:"response_shape"`
+	Host                    string                   `json:"host,omitempty"`
+	Method                  string                   `json:"method"`
+	Path                    string                   `json:"path"`
+	Count                   int                      `json:"count"`
+	Statuses                []int                    `json:"statuses,omitempty"`
+	ContentTypes            []string                 `json:"content_types,omitempty"`
+	SizeClass               string                   `json:"size_class,omitempty"`
+	RequestShape            ShapeSummary             `json:"request_shape"`
+	ResponseShape           ShapeSummary             `json:"response_shape"`
+	LowConfidenceParameters []LowConfidenceParameter `json:"low_confidence_parameters,omitempty"`
 	// ObservedAuth lists lowercased request header names observed on this
 	// cluster's entries that match common auth surfaces (Authorization,
 	// Cookie, X-API-Key, etc.). Observation-only — values are never recorded.
@@ -369,6 +370,13 @@ type EndpointCluster struct {
 	// future numeric-confidence refinements stay backward-compatible.
 	Confidence string        `json:"confidence,omitempty"`
 	Evidence   []EvidenceRef `json:"evidence,omitempty"`
+}
+
+type LowConfidenceParameter struct {
+	Name     string `json:"name"`
+	Segment  string `json:"segment"`
+	Position int    `json:"position"`
+	Reason   string `json:"reason"`
 }
 
 type ShapeSummary struct {
@@ -540,6 +548,35 @@ func WriteTrafficAnalysis(analysis *TrafficAnalysis, outputPath string) error {
 	return nil
 }
 
+// AddReservedResourceNameWarnings surfaces the rename while traffic context
+// can still suggest a domain-specific replacement; generation can only reject.
+func AddReservedResourceNameWarnings(apiSpec *spec.APISpec, analysis *TrafficAnalysis) {
+	if apiSpec == nil || analysis == nil {
+		return
+	}
+
+	resourceNames := make([]string, 0, len(apiSpec.Resources))
+	for name := range apiSpec.Resources {
+		resourceNames = append(resourceNames, name)
+	}
+	sort.Strings(resourceNames)
+	for _, name := range resourceNames {
+		resource := apiSpec.Resources[name]
+		if len(resource.Endpoints) == 0 && len(resource.SubResources) == 0 {
+			continue
+		}
+		if !apiSpec.ConflictsWithReservedCLIResourceName(name) && !apiSpec.ParseTimeReservedCobraUseName(name) {
+			continue
+		}
+		analysis.Warnings = append(analysis.Warnings, AnalysisWarning{
+			Type:       "reserved_resource_name",
+			Message:    fmt.Sprintf("resource name %q may conflict with a reserved Printing Press command or template; consider renaming it to a domain-specific command name", name),
+			Confidence: 1,
+		})
+	}
+	sortTrafficAnalysis(analysis)
+}
+
 func ReadTrafficAnalysis(inputPath string) (*TrafficAnalysis, error) {
 	if strings.TrimSpace(inputPath) == "" {
 		return nil, fmt.Errorf("input path is required")
@@ -582,7 +619,7 @@ func DeduplicateTrafficEndpoints(entries []EnrichedEntry) []EndpointGroup {
 	for _, entry := range entries {
 		method := strings.ToUpper(strings.TrimSpace(entry.Method))
 		host := strings.ToLower(extractHost(entry.URL))
-		normalizedPath := normalizeEntryPath(entry.URL)
+		normalizedPath, lowConfidence := normalizeEntryPathWithHints(entry.URL)
 		key := host + " " + method + " " + normalizedPath
 
 		if idx, ok := indexByKey[key]; ok {
@@ -596,6 +633,7 @@ func DeduplicateTrafficEndpoints(entries []EnrichedEntry) []EndpointGroup {
 			Method:         method,
 			NormalizedPath: normalizedPath,
 			Entries:        []EnrichedEntry{entry},
+			LowConfidence:  lowConfidence,
 		})
 	}
 
@@ -876,16 +914,15 @@ func detectProtections(entries []EnrichedEntry, targetURL string) []ProtectionOb
 
 	protectionSites := protectionSitesForEntries(entries, targetURL)
 	apiHosts := apiHostsForProtection(entries)
+	cleanSurface := hasCleanDocumentOrXHR(entries, protectionSites, apiHosts)
 	for index, entry := range entries {
-		entryHost := normalizedURLHost(entry.URL)
-		// If no real target or API host is known, keep the legacy broad scan
-		// instead of dropping possible protection evidence from a sparse capture.
-		if len(protectionSites) > 0 && !apiHosts[entryHost] && !protectionSites[registeredDomainOrHost(entryHost)] {
+		if !entryInProtectionScope(entry, protectionSites, apiHosts) {
 			continue
 		}
 		body := strings.ToLower(entry.ResponseBody)
 		headers := lowerHeaderMap(entry.ResponseHeaders)
 		server := headers["server"]
+		policy := bodyMarkerPolicy(entry, cleanSurface)
 		if headers["cf-mitigated"] == "challenge" {
 			add("bot_challenge", 0.97, entry, index, "Cloudflare managed challenge header", "requires browser clearance")
 		}
@@ -893,22 +930,20 @@ func detectProtections(entries []EnrichedEntry, targetURL string) []ProtectionOb
 			add("bot_challenge", 0.95, entry, index, "Vercel challenge header", "requires browser clearance")
 			add("vercel_challenge", 0.9, entry, index, "Vercel challenge header")
 		}
-		if headers["aws-waf-token"] != "" || anyHeaderPrefix(headers, "x-amzn-waf") || strings.Contains(body, "awswaf") || strings.Contains(body, "aws-waf") {
+		wafHeader := headers["aws-waf-token"] != "" || anyHeaderPrefix(headers, "x-amzn-waf")
+		wafBody := strings.Contains(body, "awswaf") || strings.Contains(body, "aws-waf")
+		if wafHeader || (policy.waf && wafBody) {
 			add("aws_waf", 0.9, entry, index, "AWS WAF challenge marker", "requires browser clearance")
 		}
 		switch {
-		case strings.Contains(server, "cloudflare") || headers["cf-ray"] != "" || strings.Contains(body, "cf-chl") || strings.Contains(body, "cloudflare"):
+		case strings.Contains(server, "cloudflare") || headers["cf-ray"] != "" || (policy.vendor && (strings.Contains(body, "cf-chl") || strings.Contains(body, "cloudflare"))):
 			add("cloudflare", 0.9, entry, index, "Cloudflare header or challenge marker")
-		case headers["x-akamai-transformed"] != "" || strings.Contains(body, "akamai"):
+		case headers["x-akamai-transformed"] != "" || (policy.vendor && strings.Contains(body, "akamai")):
 			add("akamai", 0.75, entry, index, "Akamai header or body marker")
-		case headers["x-datadome"] != "" || strings.Contains(body, "datadome"):
+		case headers["x-datadome"] != "" || (policy.vendor && strings.Contains(body, "datadome")):
 			add("datadome", 0.85, entry, index, "DataDome marker")
-		case strings.Contains(body, "perimeterx") || strings.Contains(body, "_px"):
+		case policy.vendor && (strings.Contains(body, "perimeterx") || strings.Contains(body, "_px")):
 			add("perimeterx", 0.8, entry, index, "PerimeterX marker")
-		}
-
-		if hasCaptchaChallengeMarker(entry, body) {
-			add("captcha", 0.85, entry, index, "CAPTCHA marker")
 		}
 		if entry.ResponseStatus == 403 || entry.ResponseStatus == 429 {
 			if strings.Contains(entry.ResponseContentType, "html") || strings.Contains(body, "access denied") || strings.Contains(body, "too many requests") {
@@ -920,6 +955,9 @@ func detectProtections(entries []EnrichedEntry, targetURL string) []ProtectionOb
 			if strings.Contains(strings.ToLower(location), "login") || strings.Contains(strings.ToLower(location), "signin") {
 				add("login_redirect", 0.8, entry, index, "redirect to login")
 			}
+		}
+		if policy.captcha && hasCaptchaChallengeMarker(entry, body) {
+			add("captcha", 0.85, entry, index, "CAPTCHA marker")
 		}
 	}
 
@@ -934,6 +972,84 @@ func detectProtections(entries []EnrichedEntry, targetURL string) []ProtectionOb
 		return out[i].Confidence > out[j].Confidence
 	})
 	return out
+}
+
+// JS and CSS quote anti-bot SDK names. Those body substrings are not a
+// challenge: they must not outvote a clean document or XHR, and captcha
+// words in an asset must not set browser_required on their own. Header
+// signals, denial and login responses, and a first-party challenge script
+// stay evidence even on a static asset.
+type protectionBodyPolicy struct {
+	vendor  bool
+	waf     bool
+	captcha bool
+}
+
+func bodyMarkerPolicy(entry EnrichedEntry, cleanSurface bool) protectionBodyPolicy {
+	if !isStaticAssetResponse(entry) {
+		return protectionBodyPolicy{vendor: true, waf: true, captcha: true}
+	}
+	if cleanSurface {
+		return protectionBodyPolicy{waf: true}
+	}
+	return protectionBodyPolicy{vendor: true, waf: true}
+}
+
+func isStaticAssetResponse(entry EnrichedEntry) bool {
+	media, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(entry.ResponseContentType)), ";")
+	media = strings.TrimSpace(media)
+	switch {
+	case strings.Contains(media, "html"), strings.Contains(media, "json"), strings.Contains(media, "xml"):
+		return false
+	case strings.Contains(media, "javascript"), strings.Contains(media, "ecmascript"), media == "text/css", media == "application/css":
+		return true
+	}
+	path := strings.ToLower(extractPath(entry.URL))
+	return strings.HasSuffix(path, ".js") || strings.HasSuffix(path, ".mjs") || strings.HasSuffix(path, ".cjs") || strings.HasSuffix(path, ".css")
+}
+
+func hasCleanDocumentOrXHR(entries []EnrichedEntry, protectionSites, apiHosts map[string]bool) bool {
+	for _, entry := range entries {
+		if !entryInProtectionScope(entry, protectionSites, apiHosts) {
+			continue
+		}
+		if isCleanDocumentOrXHR(entry) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCleanDocumentOrXHR(entry EnrichedEntry) bool {
+	if isStaticAssetResponse(entry) || !isDocumentOrXHR(entry) {
+		return false
+	}
+	if entry.ResponseStatus < 200 || entry.ResponseStatus >= 300 {
+		return false
+	}
+	headers := lowerHeaderMap(entry.ResponseHeaders)
+	if headers["cf-mitigated"] == "challenge" || headers["x-vercel-mitigated"] == "challenge" || headers["x-vercel-challenge-token"] != "" {
+		return false
+	}
+	return !hasCaptchaChallengeMarker(entry, strings.ToLower(entry.ResponseBody))
+}
+
+func isDocumentOrXHR(entry EnrichedEntry) bool {
+	if entry.Classification == "api" {
+		return true
+	}
+	ct := strings.ToLower(entry.ResponseContentType)
+	return strings.Contains(ct, "html") || strings.Contains(ct, "json") || strings.Contains(ct, "xml")
+}
+
+// If no real target or API host is known, keep the legacy broad scan
+// instead of dropping possible protection evidence from a sparse capture.
+func entryInProtectionScope(entry EnrichedEntry, protectionSites, apiHosts map[string]bool) bool {
+	if len(protectionSites) == 0 {
+		return true
+	}
+	host := normalizedURLHost(entry.URL)
+	return apiHosts[host] || protectionSites[registeredDomainOrHost(host)]
 }
 
 func protectionSitesForEntries(entries []EnrichedEntry, targetURL string) map[string]bool {
@@ -1329,9 +1445,10 @@ func buildEndpointClusters(groups []EndpointGroup, entries []EnrichedEntry) []En
 	clusters := make([]EndpointCluster, 0, len(groups))
 	for _, group := range groups {
 		cluster := EndpointCluster{
-			Method: group.Method,
-			Path:   group.NormalizedPath,
-			Count:  len(group.Entries),
+			Method:                  group.Method,
+			Path:                    group.NormalizedPath,
+			Count:                   len(group.Entries),
+			LowConfidenceParameters: group.LowConfidence,
 		}
 		if len(group.Entries) > 0 {
 			cluster.Host = extractHost(group.Entries[0].URL)
@@ -1582,7 +1699,55 @@ func detectAnalysisWarnings(entries []EnrichedEntry, clusters []EndpointCluster)
 			warnings = append(warnings, AnalysisWarning{Type: "error_status_cluster", Message: "Endpoint cluster only observed error HTTP statuses.", Confidence: 0.7, Evidence: cluster.Evidence})
 		}
 	}
+	if allEndpointClustersHaveEmptyResponseShape(clusters) {
+		warnings = append(warnings, AnalysisWarning{
+			Type:       "empty_response_shapes",
+			Message:    "All endpoint clusters have empty response shapes; capture may have omitted response bodies. Re-fetch discovered endpoints with curl or another direct HTTP path before generating types.",
+			Confidence: 0.9,
+			Evidence:   evidenceForClusters(clusters),
+		})
+	}
 	return warnings
+}
+
+func allEndpointClustersHaveEmptyResponseShape(clusters []EndpointCluster) bool {
+	if len(clusters) == 0 {
+		return false
+	}
+	seenCluster := false
+	for _, cluster := range clusters {
+		if cluster.Count == 0 {
+			continue
+		}
+		if clusterHasOnlyNoContentStatuses(cluster) {
+			continue
+		}
+		seenCluster = true
+		if cluster.ResponseShape.Kind != "" || len(cluster.ResponseShape.Fields) > 0 {
+			return false
+		}
+	}
+	return seenCluster
+}
+
+func clusterHasOnlyNoContentStatuses(cluster EndpointCluster) bool {
+	if len(cluster.Statuses) == 0 {
+		return false
+	}
+	for _, status := range cluster.Statuses {
+		if status != 204 && status != 205 {
+			return false
+		}
+	}
+	return true
+}
+
+func evidenceForClusters(clusters []EndpointCluster) []EvidenceRef {
+	var evidence []EvidenceRef
+	for _, cluster := range clusters {
+		evidence = appendEvidence(evidence, cluster.Evidence...)
+	}
+	return evidence
 }
 
 func suggestCandidateCommands(clusters []EndpointCluster) []CandidateCommand {

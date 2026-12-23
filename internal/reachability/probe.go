@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/enetx/surf"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/version"
 )
 
@@ -34,7 +33,7 @@ type Options struct {
 
 	// HTTPClientFactory is a test seam. When non-nil, both probe rungs
 	// resolve their *http.Client through this function instead of building
-	// a real stdlib or Surf client. Production callers leave it nil.
+	// a real stdlib or Chrome-impersonating client. Production callers leave it nil.
 	HTTPClientFactory func(Transport, time.Duration) (*http.Client, error)
 }
 
@@ -75,6 +74,7 @@ func Probe(ctx context.Context, url string, opts Options) (*Result, error) {
 		if pr.Status > 0 && len(pr.Evidence) == 0 && statusIsClear(pr.Status) && !stdlibCleared(result) {
 			result.Mode = ModeBrowserHTTP
 			result.Confidence = 0.85
+			result.BodyEvidence = bodyEvidenceFromProbes(result.Probes)
 			result.Recommendation = Recommendation{
 				Runtime:   ModeBrowserHTTP,
 				Rationale: "Surf with Chrome TLS fingerprint cleared the protection that blocked plain stdlib HTTP.",
@@ -105,6 +105,7 @@ func stdlibCleared(result *Result) bool {
 func classifyStdlibSuccess(result *Result, partial bool) {
 	result.Mode = ModeStandardHTTP
 	result.Confidence = 0.95
+	result.BodyEvidence = bodyEvidenceFromProbes(result.Probes)
 	result.Recommendation = Recommendation{
 		Runtime:   ModeStandardHTTP,
 		Rationale: "Plain stdlib HTTP returned a non-error response; no special transport needed.",
@@ -186,6 +187,7 @@ func statusIsClear(status int) bool {
 // no rung returned a clear pass.
 func classifyFailure(result *Result, partial bool) {
 	result.Partial = partial
+	result.BodyEvidence = bodyEvidenceFromProbes(result.Probes)
 
 	hasProtection := false
 	allTransportErrors := true
@@ -269,13 +271,29 @@ func runRung(ctx context.Context, url string, transport Transport, opts Options)
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, bodyReadCap))
 	protections := classifyResponse(resp.StatusCode, resp.Header, string(body))
 	pr.Evidence = protectionsToEvidence(protections)
+	pr.BodyEvidence = protectionsToBodyEvidence(protections)
 	pr.ElapsedMS = time.Since(start).Milliseconds()
 	return pr
 }
 
+func bodyEvidenceFromProbes(probes []ProbeResult) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, pr := range probes {
+		for _, marker := range pr.BodyEvidence {
+			if seen[marker] {
+				continue
+			}
+			seen[marker] = true
+			out = append(out, marker)
+		}
+	}
+	return out
+}
+
 // buildClient constructs the *http.Client for one probe rung. Tests
 // override via opts.HTTPClientFactory; production callers get the real
-// stdlib client or Surf with Chrome impersonation.
+// stdlib client or the uTLS Chrome-impersonating client.
 func buildClient(transport Transport, opts Options) (*http.Client, error) {
 	if opts.HTTPClientFactory != nil {
 		return opts.HTTPClientFactory(transport, opts.Timeout)
@@ -284,13 +302,11 @@ func buildClient(transport Transport, opts Options) (*http.Client, error) {
 	case TransportStdlib:
 		return &http.Client{Timeout: opts.Timeout}, nil
 	case TransportSurfChrome:
-		client, err := surf.NewClient().Builder().Impersonate().Chrome().Timeout(opts.Timeout).Build().Result()
+		client, err := newChromeClient(opts.Timeout)
 		if err != nil {
-			return nil, fmt.Errorf("build surf client: %w", err)
+			return nil, fmt.Errorf("build chrome client: %w", err)
 		}
-		std := client.Std()
-		std.Timeout = opts.Timeout
-		return std, nil
+		return client, nil
 	default:
 		return nil, fmt.Errorf("unknown transport: %q", transport)
 	}

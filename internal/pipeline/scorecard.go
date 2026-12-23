@@ -34,7 +34,7 @@ var infraCoreFiles = map[string]bool{
 var infraAllFiles = map[string]bool{
 	"helpers.go": true, "root.go": true, "doctor.go": true, "auth.go": true,
 	"export.go": true, "import.go": true, "search.go": true, "sync.go": true,
-	"tail.go": true, "analytics.go": true,
+	"tail.go": true, "analytics.go": true, "local_data.go": true,
 }
 
 var actionableDoctorSuggestionRE = regexp.MustCompile(`(?i)\b(run|try)\b.{0,80}\bdoctor\b`)
@@ -52,6 +52,7 @@ type Scorecard struct {
 	OverallGrade                string                      `json:"overall_grade"`
 	GapReport                   []string                    `json:"gap_report"`
 	UnscoredDimensions          []string                    `json:"unscored_dimensions,omitempty"`
+	UnverifiedDimensions        []string                    `json:"unverified_dimensions,omitempty"`
 	NovelFeatureDepthMismatches []NovelFeatureDepthMismatch `json:"novel_feature_depth_mismatches,omitempty"`
 
 	verifyCalibrationFloor   int
@@ -94,7 +95,7 @@ type SteinerScore struct {
 }
 
 // Dimension identifiers used by recordOptionalScore, scorecardTierMax,
-// IsDimensionUnscored, and renderers (renderHumanScorecard,
+// IsDimensionUnscored, IsDimensionUnverified, and renderers (renderHumanScorecard,
 // writeScorecardMD). Any dimension that can land in
 // Scorecard.UnscoredDimensions has a constant here so a typo at any
 // call site fails the compile rather than silently returning false
@@ -110,6 +111,8 @@ const (
 	DimPathValidity          = "path_validity"
 	DimAuthProtocol          = "auth_protocol"
 	DimSyncCorrectness       = "sync_correctness"
+	DimTypeFidelity          = "type_fidelity"
+	DimDeadCode              = "dead_code"
 	DimLiveAPIVerification   = "live_api_verification"
 	// HTTP-API-shaped dimensions that do not apply to a BLE device CLI (no remote
 	// API, no sync->sql->search pipeline, no response cache). Marked N/A for
@@ -133,6 +136,12 @@ type CompScore struct {
 // RunScorecard evaluates generated CLI files and produces a scorecard.
 // If verifyReport is non-nil, verify results calibrate the final score.
 func RunScorecard(outputDir, pipelineDir, specPath string, verifyReport *VerifyReport) (*Scorecard, error) {
+	canonicalDir, err := ResolveTargetDir(outputDir)
+	if err != nil {
+		return nil, err
+	}
+	outputDir = canonicalDir
+
 	// Strip the CLI suffix because outputDir from fullrun (paths.WorkingCLIDir)
 	// and library checkouts both end in -pp-cli; APIName is the API slug,
 	// not the binary name, and lands in user-visible output (Markdown
@@ -222,6 +231,17 @@ func recordOptionalScore(sc *Scorecard, target *int, dimension string, score int
 	sc.UnscoredDimensions = append(sc.UnscoredDimensions, dimension)
 }
 
+func markUnverifiedDimension(sc *Scorecard, dimensions ...string) {
+	for _, dimension := range dimensions {
+		if !slices.Contains(sc.UnscoredDimensions, dimension) {
+			sc.UnscoredDimensions = append(sc.UnscoredDimensions, dimension)
+		}
+		if !slices.Contains(sc.UnverifiedDimensions, dimension) {
+			sc.UnverifiedDimensions = append(sc.UnverifiedDimensions, dimension)
+		}
+	}
+}
+
 func scoreSpecDimensions(sc *Scorecard, outputDir, specPath string) (*openAPISpecInfo, error) {
 	if isDeviceBackedCLIDir(outputDir) || looksLikeDeviceSpecFile(specPath) {
 		sc.UnscoredDimensions = append(sc.UnscoredDimensions, DimPathValidity, DimAuthProtocol)
@@ -233,8 +253,9 @@ func scoreSpecDimensions(sc *Scorecard, outputDir, specPath string) (*openAPISpe
 	}
 	specPath = scorecardSpecPath(outputDir, specPath)
 	if specPath == "" {
-		// No spec: mark spec-dependent dimensions as unscored.
-		sc.UnscoredDimensions = append(sc.UnscoredDimensions, DimPathValidity, DimAuthProtocol)
+		// No spec: these dimensions are applicable to an HTTP CLI, but the
+		// scorer has no source evidence with which to establish them.
+		markUnverifiedDimension(sc, DimPathValidity, DimAuthProtocol)
 		return nil, nil
 	}
 
@@ -243,10 +264,12 @@ func scoreSpecDimensions(sc *Scorecard, outputDir, specPath string) (*openAPISpe
 		return nil, err
 	}
 
-	if spec.IsSynthetic() {
-		// Hand-built commands intentionally go beyond the spec; path-validity
-		// is not applicable. Mark unscored so the tier-2 denominator excludes
-		// it rather than awarding a 10-point cushion the CLI didn't earn.
+	if spec.IsSynthetic() || spec.IsGraphQL {
+		// Hand-built commands intentionally go beyond the spec, and GraphQL
+		// CLIs expose semantic command paths over one POST endpoint. In both
+		// cases path-validity is not applicable. Mark unscored so the tier-2
+		// denominator excludes it rather than awarding a 10-point cushion the
+		// CLI didn't earn.
 		sc.UnscoredDimensions = append(sc.UnscoredDimensions, DimPathValidity)
 	} else {
 		pathValidity := evaluatePathValidity(outputDir, spec)
@@ -277,6 +300,8 @@ func scoreDomainDimensions(sc *Scorecard, outputDir string, spec *openAPISpecInf
 		// BLE device CLIs have no sync->sql->search data pipeline; the HTTP-shaped
 		// pipeline and sync checks don't apply. Mark N/A rather than scoring 0.
 		sc.UnscoredDimensions = append(sc.UnscoredDimensions, DimDataPipelineIntegrity, DimSyncCorrectness)
+	} else if !hasScorecardLocalStore(outputDir) {
+		sc.UnscoredDimensions = append(sc.UnscoredDimensions, DimDataPipelineIntegrity, DimSyncCorrectness)
 	} else {
 		sc.Steinberger.DataPipelineIntegrity = scoreDataPipelineIntegrity(outputDir)
 		if isLocalDatastoreCLIDir(outputDir) {
@@ -287,6 +312,8 @@ func scoreDomainDimensions(sc *Scorecard, outputDir string, spec *openAPISpecInf
 	}
 	if isDevice {
 		sc.Steinberger.TypeFidelity = scoreTypeFidelityDevice(outputDir)
+	} else if !hasScorecardLocalStore(outputDir) {
+		sc.UnscoredDimensions = append(sc.UnscoredDimensions, DimTypeFidelity)
 	} else {
 		sc.Steinberger.TypeFidelity = scoreTypeFidelity(outputDir, spec)
 	}
@@ -332,7 +359,7 @@ func finalizeScorecard(sc *Scorecard, outputDir, pipelineDir string, verifyRepor
 	applyScorecardCalibration(sc)
 
 	// Grade
-	sc.OverallGrade = computeGrade(sc.Steinberger.Percentage)
+	sc.OverallGrade = formatScorecardGrade(sc, computeGrade(sc.Steinberger.Percentage))
 
 	// Gap report for dimensions below 5
 	sc.GapReport = buildGapReport(sc.Steinberger, sc.UnscoredDimensions)
@@ -363,6 +390,37 @@ func writeScorecardArtifacts(sc *Scorecard, pipelineDir string) error {
 
 func (sc *Scorecard) IsDimensionUnscored(name string) bool {
 	return slices.Contains(sc.UnscoredDimensions, name)
+}
+
+func (sc *Scorecard) IsDimensionUnverified(name string) bool {
+	return slices.Contains(sc.UnverifiedDimensions, name)
+}
+
+var scorecardDimensionNames = []string{
+	"output_modes", "auth", "error_handling", "terminal_ux", "readme", "doctor",
+	"agent_native", "mcp_quality", DimMCPDescriptionQuality, DimMCPTokenEfficiency,
+	DimMCPRemoteTransport, DimMCPToolDesign, DimMCPSurfaceStrategy, DimLocalCache,
+	DimCacheFreshness, "breadth", DimVision, DimWorkflows, DimInsight, DimAgentWorkflow,
+	DimPathValidity, DimAuthProtocol, DimDataPipelineIntegrity, DimSyncCorrectness,
+	DimTypeFidelity, DimDeadCode, DimLiveAPIVerification,
+}
+
+func formatScorecardGrade(sc *Scorecard, grade string) string {
+	if sc == nil || len(sc.UnverifiedDimensions) == 0 {
+		return grade
+	}
+	applicable := 0
+	for _, dimension := range scorecardDimensionNames {
+		if sc.IsDimensionUnscored(dimension) && !sc.IsDimensionUnverified(dimension) {
+			continue
+		}
+		applicable++
+	}
+	return fmt.Sprintf("%s (%d of %d dimensions unverified: %s)",
+		grade,
+		len(sc.UnverifiedDimensions),
+		applicable,
+		strings.Join(sc.UnverifiedDimensions, ", "))
 }
 
 func scoreOutputModes(dir string) int {
@@ -652,7 +710,7 @@ func hasDoctorHTTPReachability(content string) bool {
 		strings.Contains(content, "http.NewRequest") {
 		return true
 	}
-	clientCallRe := regexp.MustCompile(`\b[A-Za-z_]\w*(?:Client|HTTPClient)?\.(?:Get|Head|Post|Put|Patch|Delete|Do)\s*\(`)
+	clientCallRe := regexp.MustCompile(`\b[A-Za-z_]\w*(?:Client|HTTPClient)?\.(?:Get(?:WithHeaders(?:NoCache)?(?:Values)?)?|Head|Post|Put|Patch|Delete|Do)\s*\(`)
 	inlineClientCallRe := regexp.MustCompile(`\(&http\.Client\s*\{[^}]*\}\)\.(?:Get|Head|Post|Put|Patch|Delete|Do)\s*\(`)
 	return clientCallRe.MatchString(content) || inlineClientCallRe.MatchString(content)
 }
@@ -1264,7 +1322,7 @@ func ApplyLiveCheckToScorecard(sc *Scorecard, live *LiveCheckResult) {
 	sc.Steinberger.Insight = *insightCap
 	recomputeScorecardTotals(sc)
 	applyScorecardCalibration(sc)
-	sc.OverallGrade = computeGrade(sc.Steinberger.Percentage)
+	sc.OverallGrade = formatScorecardGrade(sc, computeGrade(sc.Steinberger.Percentage))
 	sc.GapReport = buildGapReport(sc.Steinberger, sc.UnscoredDimensions)
 	appendNovelFeatureDepthGaps(sc)
 }
@@ -1342,7 +1400,7 @@ func recomputeScorecardTotals(sc *Scorecard) {
 		sc.Steinberger.AgentWorkflow,
 	)
 
-	tier1Max := scorecardTierMax(sc, 200, DimMCPDescriptionQuality, DimMCPTokenEfficiency, DimCacheFreshness, DimMCPRemoteTransport, DimMCPToolDesign, DimMCPSurfaceStrategy, DimLocalCache, DimVision, DimWorkflows, DimInsight, DimAgentWorkflow)
+	tier1Max, tier2Max := ScorecardTierDenominators(sc)
 	tier1Normalized := 0
 	if tier1Max > 0 {
 		tier1Normalized = (tier1Raw * 50) / tier1Max
@@ -1358,13 +1416,23 @@ func recomputeScorecardTotals(sc *Scorecard) {
 		sc.Steinberger.LiveAPIVerification,
 	)
 
-	tier2Max := scorecardTierMax(sc, 60, DimLiveAPIVerification, DimPathValidity, DimAuthProtocol, DimSyncCorrectness, DimDataPipelineIntegrity)
 	tier2Normalized := 0
 	if tier2Max > 0 {
 		tier2Normalized = (tier2Raw * 50) / tier2Max
 	}
 	sc.Steinberger.Total = tier1Normalized + tier2Normalized
 	sc.Steinberger.Percentage = sc.Steinberger.Total
+}
+
+// ScorecardTierDenominators is the pair recomputeScorecardTotals divides by,
+// so a renderer can print the same maxima the total used.
+func ScorecardTierDenominators(sc *Scorecard) (infrastructure, domain int) {
+	if sc == nil {
+		return 0, 0
+	}
+	infrastructure = scorecardTierMax(sc, 200, DimMCPDescriptionQuality, DimMCPTokenEfficiency, DimCacheFreshness, DimMCPRemoteTransport, DimMCPToolDesign, DimMCPSurfaceStrategy, DimLocalCache, DimVision, DimWorkflows, DimInsight, DimAgentWorkflow)
+	domain = scorecardTierMax(sc, 60, DimLiveAPIVerification, DimPathValidity, DimAuthProtocol, DimSyncCorrectness, DimDataPipelineIntegrity, DimTypeFidelity)
+	return infrastructure, domain
 }
 
 func sumScorecardDimensions(scores ...int) (total int) {
@@ -1378,10 +1446,21 @@ func scorecardTierMax(sc *Scorecard, base int, optionalDimensions ...string) int
 	max := base
 	for _, name := range optionalDimensions {
 		if sc.IsDimensionUnscored(name) {
-			max -= 10
+			max -= scorecardDimensionMax(name)
 		}
 	}
 	return max
+}
+
+func scorecardDimensionMax(name string) int {
+	if name == DimTypeFidelity || name == DimDeadCode {
+		return 5
+	}
+	return 10
+}
+
+func hasScorecardLocalStore(dir string) bool {
+	return fileExists(filepath.Join(dir, "internal", "store", "store.go"))
 }
 
 func scoreBreadth(dir string) int {
@@ -1466,9 +1545,23 @@ func scoreVision(dir string) int {
 	if fileExists(filepath.Join(cliDir, "import.go")) {
 		tier1 += 0.5
 	}
-	// internal/learn/doc.go is the presence sentinel for the recall/teach loop (+0.5).
-	if fileExists(filepath.Join(dir, "internal", "learn", "doc.go")) {
-		tier1 += 0.5
+	// Learn-loop credit is static-behavioral, never presence-only. The old
+	// internal/learn/doc.go sentinel is retired: with the learn loop
+	// default-on, every printed CLI ships that file, so its presence proves
+	// nothing. Instead the half point splits into two quarter-point signals:
+	//   +0.25 when the learn command surface (teach + recall + learnings) is
+	//         actually registered on the root command, read via the same
+	//         reachable-command parse the rest of the scorer uses;
+	//   +0.25 when the emitted seed artifact carries non-empty entity lookup
+	//         seeds (the per-CLI lookups.SeedConfig map the generator stamps).
+	// Both are pure static content scans. Execution proof (verify matrix,
+	// learn stats runs) belongs to verify and the acceptance print — the
+	// scorecard never executes binaries.
+	if learnCommandSurfaceRegistered(cliDir) {
+		tier1 += 0.25
+	}
+	if learnEntitySeedsNonEmpty(dir) {
+		tier1 += 0.25
 	}
 	// Workflow or compound command files
 	hasWorkflowShape := false
@@ -1577,6 +1670,52 @@ func registeredCommandContent(cliDir string, registeredFiles map[string]bool) ma
 func hasCommandContentMatching(commandContent map[string]string, match func(string) bool) bool {
 	for _, content := range commandContent {
 		if match(content) {
+			return true
+		}
+	}
+	return false
+}
+
+// learnCommandSurfaceRegistered reports whether the learn loop's command
+// surface is reachable from the emitted root command: teach, recall, and
+// learnings must all appear as registered constructor calls in root.go
+// (rootCmd.AddCommand(newTeachCmd(...)) and friends). This reuses the same
+// AST-based registered-call parse the reachable-command scorer uses, so an
+// orphan teach.go that nothing registers earns no credit.
+func learnCommandSurfaceRegistered(cliDir string) bool {
+	rootContent := readFileContent(filepath.Join(cliDir, "root.go"))
+	if rootContent == "" {
+		return false
+	}
+	ctors := addCommandConstructorCalls(rootContent)
+	return ctors["newTeachCmd"] && ctors["newRecallCmd"] && ctors["newLearningsCmd"]
+}
+
+// learnSeedMapRe matches the emitted shape that can actually carry seed rows.
+var learnSeedMapRe = regexp.MustCompile(`map\s*\[\s*string\s*\]\s*\[\s*\](?:lookups\.)?SeedConfig`)
+
+// learnSeedDataRe matches a stamped entity-lookup seed row: a Canonical
+// field assigned a string literal ({Canonical: "SEA", ...}). The generic
+// lookups library only ever writes variable references (Canonical:
+// s.Canonical), so this shape is unique to per-CLI seed data.
+var learnSeedDataRe = regexp.MustCompile(`Canonical:\s*"`)
+
+// learnEntitySeedsNonEmpty reports whether the emitted tree carries
+// non-empty entity lookup seeds. The generator stamps the per-CLI seed map
+// into internal/cli/learn_init.go as a lookups.SeedConfig literal with at
+// least one Canonical entry; an empty learn block emits no such literal.
+// A hand-authored seed table under internal/learn/lookups counts the same
+// way. Pure static content scan — no binary ever runs.
+func learnEntitySeedsNonEmpty(dir string) bool {
+	for _, p := range []string{
+		filepath.Join(dir, "internal", "cli", "learn_init.go"),
+		filepath.Join(dir, "internal", "learn", "lookups", "seeds.go"),
+	} {
+		content := readFileContent(p)
+		if content == "" {
+			continue
+		}
+		if learnSeedMapRe.MatchString(content) && learnSeedDataRe.MatchString(content) {
 			return true
 		}
 	}
@@ -1701,22 +1840,27 @@ func manifestNovelFeatureLeaves(dir string) map[string]bool {
 }
 
 // registeredCommandFiles returns the set of cli/*.go filenames whose command
-// constructor is wired into the Cobra tree through AddCommand calls. Files
-// without a registered constructor should not inflate workflow/insight scores
-// even if they match prefix or behavioral heuristics — they're orphans, dead
-// code, or half-built commands that the user cannot actually invoke.
+// constructor is wired into the Cobra tree. Files without a registered
+// constructor should not inflate workflow/insight scores even if they match
+// prefix or behavioral heuristics — they're orphans, dead code, or
+// half-built commands that the user cannot actually invoke.
 //
-// Returns an empty map if root.go is missing or parsing yields no matches so
-// callers can fall open to the prior heuristic behavior (older or partial CLI
-// trees where the registration graph isn't parseable).
+// Reachability starts at root.go and at every non-test file that calls
+// registerNovelCommand. Hook files are roots because init runs them, and the
+// file often defines no constructor, so a constructor-definition scan never
+// enters it. addNovelCommandIfAbsent inside an already-reachable file counts
+// the same as AddCommand.
+//
+// Returns an empty map if root.go is missing or no registrations are found so
+// callers can fall open for older or partial CLI trees.
 func registeredCommandFiles(cliDir string) map[string]bool {
 	rootContent := readFileContent(filepath.Join(cliDir, "root.go"))
 	if rootContent == "" {
 		return map[string]bool{}
 	}
 
-	reachableCtors := addCommandConstructorCalls(rootContent)
-	if len(reachableCtors) == 0 {
+	entries, err := os.ReadDir(cliDir)
+	if err != nil {
 		return map[string]bool{}
 	}
 
@@ -1724,10 +1868,6 @@ func registeredCommandFiles(cliDir string) map[string]bool {
 	// Re-scan newly reachable command files for child AddCommand calls so
 	// subcommands defined outside root.go still count as user-reachable.
 	defRe := regexp.MustCompile(`^func\s+(new[A-Z][A-Za-z0-9_]*Cmd)\s*\(`)
-	entries, err := os.ReadDir(cliDir)
-	if err != nil {
-		return map[string]bool{}
-	}
 	fileContent := map[string]string{}
 	fileDefs := map[string][]string{}
 	for _, e := range entries {
@@ -1742,6 +1882,14 @@ func registeredCommandFiles(cliDir string) map[string]bool {
 				fileDefs[e.Name()] = append(fileDefs[e.Name()], sm[1])
 			}
 		}
+	}
+
+	reachableCtors := addCommandConstructorCalls(rootContent)
+	for ctor := range novelHookReachableConstructors(fileContent) {
+		reachableCtors[ctor] = true
+	}
+	if len(reachableCtors) == 0 {
+		return map[string]bool{}
 	}
 
 	result := make(map[string]bool)
@@ -1772,6 +1920,161 @@ func registeredCommandFiles(cliDir string) map[string]bool {
 	return result
 }
 
+// novelHookReachableConstructors returns constructors passed to AddCommand or
+// addNovelCommandIfAbsent from registerNovelCommand hook files. A hook file is
+// a root even when the callback is a named function, or a package-level
+// variable holding a function literal, in another file: init registers it,
+// and that other file may itself define no constructor.
+func novelHookReachableConstructors(fileContent map[string]string) map[string]bool {
+	type hookIndex struct {
+		calls   bool
+		callees []string
+		funcs   []string
+	}
+	indexed := make(map[string]hookIndex, len(fileContent))
+	definedIn := map[string][]string{}
+	for name, content := range fileContent {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		calls, callees, funcs := indexNovelHookFile(content)
+		indexed[name] = hookIndex{calls: calls, callees: callees, funcs: funcs}
+		for _, fn := range funcs {
+			definedIn[fn] = append(definedIn[fn], name)
+		}
+	}
+
+	rooted := map[string]bool{}
+	for name, idx := range indexed {
+		if !idx.calls {
+			continue
+		}
+		rooted[name] = true
+		for _, callee := range idx.callees {
+			for _, file := range definedIn[callee] {
+				rooted[file] = true
+			}
+		}
+	}
+
+	ctors := map[string]bool{}
+	for name := range rooted {
+		for ctor := range addCommandConstructorCalls(fileContent[name]) {
+			ctors[ctor] = true
+		}
+	}
+	return ctors
+}
+
+func indexNovelHookFile(content string) (calls bool, callees []string, funcs []string) {
+	file, err := parser.ParseFile(token.NewFileSet(), "", content, parser.SkipObjectResolution)
+	if err != nil {
+		return false, nil, nil
+	}
+	funcs = novelHookFuncNames(file)
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		ident, ok := call.Fun.(*ast.Ident)
+		if !ok || ident.Name != "registerNovelCommand" || len(call.Args) != 1 {
+			return true
+		}
+		calls = true
+		if arg, ok := call.Args[0].(*ast.Ident); ok && arg.Name != "" {
+			callees = append(callees, arg.Name)
+		}
+		return true
+	})
+	return calls, callees, funcs
+}
+
+// novelHookFuncNames lists names another file can pass to registerNovelCommand:
+// package-level funcs, and package-level variables holding a hook literal.
+// Locals are omitted because indexing one would root its file when a real
+// hook reused the name.
+func novelHookFuncNames(file *ast.File) []string {
+	seen := map[string]bool{}
+	var funcs []string
+	add := func(name string) {
+		if name == "" || name == "_" || seen[name] {
+			return
+		}
+		seen[name] = true
+		funcs = append(funcs, name)
+	}
+	pkgVars := map[string]bool{}
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			if d.Recv != nil || d.Name == nil {
+				continue
+			}
+			add(d.Name.Name)
+		case *ast.GenDecl:
+			if d.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range d.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, name := range vs.Names {
+					if name == nil || name.Name == "" || name.Name == "_" {
+						continue
+					}
+					pkgVars[name.Name] = true
+					if i < len(vs.Values) && isNovelHookFuncLit(vs.Values[i]) {
+						add(name.Name)
+					}
+				}
+			}
+		}
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		assign, ok := n.(*ast.AssignStmt)
+		if !ok || assign.Tok != token.ASSIGN {
+			return true
+		}
+		for i, lhs := range assign.Lhs {
+			ident, ok := lhs.(*ast.Ident)
+			if !ok || !pkgVars[ident.Name] || i >= len(assign.Rhs) {
+				continue
+			}
+			if isNovelHookFuncLit(assign.Rhs[i]) {
+				add(ident.Name)
+			}
+		}
+		return true
+	})
+	return funcs
+}
+
+// registerNovelCommand runs func(root *cobra.Command, ...). Other function
+// values are not that callback.
+func isNovelHookFuncLit(expr ast.Expr) bool {
+	lit, ok := expr.(*ast.FuncLit)
+	if !ok || lit.Type == nil || lit.Type.Params == nil || len(lit.Type.Params.List) == 0 {
+		return false
+	}
+	return isStarCobraCommand(lit.Type.Params.List[0].Type)
+}
+
+func isStarCobraCommand(expr ast.Expr) bool {
+	star, ok := expr.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := star.X.(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil || sel.Sel.Name != "Command" {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	return ok && pkg.Name == "cobra"
+}
+
 func addCommandConstructorCalls(content string) map[string]bool {
 	file, err := parser.ParseFile(token.NewFileSet(), "", content, 0)
 	if err != nil {
@@ -1784,11 +2087,28 @@ func addCommandConstructorCalls(content string) map[string]bool {
 		if !ok {
 			return true
 		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok || sel.Sel == nil || sel.Sel.Name != "AddCommand" {
+		helperCall := false
+		switch fun := call.Fun.(type) {
+		case *ast.SelectorExpr:
+			if fun.Sel == nil || fun.Sel.Name != "AddCommand" {
+				return true
+			}
+		case *ast.Ident:
+			if fun.Name != "addNovelCommandIfAbsent" {
+				return true
+			}
+			helperCall = true
+		default:
 			return true
 		}
-		for _, arg := range call.Args {
+		args := call.Args
+		if helperCall {
+			if len(args) != 2 {
+				return true
+			}
+			args = args[1:]
+		}
+		for _, arg := range args {
 			if ctor := commandConstructorName(arg); ctor != "" {
 				ctors[ctor] = true
 			}
@@ -1859,7 +2179,7 @@ func scoreWorkflows(dir string) int {
 			continue
 		}
 
-		// If root.go registration is discoverable, require the file to define a
+		// If command registration is discoverable, require the file to define a
 		// registered constructor. Falls open when no registrations are found at
 		// all (older CLIs or partial builds) so we don't zero out scores
 		// unexpectedly.
@@ -2127,6 +2447,7 @@ type openAPISpecInfo struct {
 	OAuthScopeRequirements []oauthScopeRequirement
 	PositionalParamCount   int
 	Kind                   string // see apispec.KindREST / apispec.KindSynthetic
+	IsGraphQL              bool
 }
 
 func (s *openAPISpecInfo) IsSynthetic() bool {
@@ -2181,6 +2502,7 @@ func loadOpenAPISpecData(data []byte, specPath string) (*openAPISpecInfo, error)
 
 	info := &openAPISpecInfo{
 		SecuritySchemes: make(map[string]openAPISecurityScheme),
+		IsGraphQL:       hasGraphQLEndpointExtension(raw),
 	}
 	if paths, ok := raw["paths"].(map[string]any); ok {
 		for path := range paths {
@@ -2309,6 +2631,47 @@ func loadOpenAPISpecData(data []byte, specPath string) (*openAPISpecInfo, error)
 	}
 
 	return info, nil
+}
+
+func hasGraphQLEndpointExtension(raw map[string]any) bool {
+	if hasNonEmptyStringExtension(raw, "x-graphql-endpoint") {
+		return true
+	}
+	if info, ok := raw["info"].(map[string]any); ok && hasNonEmptyStringExtension(info, "x-graphql-endpoint") {
+		return true
+	}
+	if paths, ok := raw["paths"].(map[string]any); ok {
+		for _, pathValue := range paths {
+			pathItem, ok := pathValue.(map[string]any)
+			if !ok {
+				continue
+			}
+			if hasNonEmptyStringExtension(pathItem, "x-graphql-endpoint") {
+				return true
+			}
+			for method, operationValue := range pathItem {
+				if !isHTTPMethod(method) {
+					continue
+				}
+				operation, ok := operationValue.(map[string]any)
+				if ok && hasNonEmptyStringExtension(operation, "x-graphql-endpoint") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func hasNonEmptyStringExtension(fields map[string]any, key string) bool {
+	if fields == nil {
+		return false
+	}
+	value, ok := fields[key]
+	if !ok {
+		return false
+	}
+	return strings.TrimSpace(asString(value)) != ""
 }
 
 func operationIDFromRaw(operation map[string]any) string {
@@ -2648,6 +3011,14 @@ func scoreAuthScheme(clientContent, configContent, authContent string, hasStruct
 	}
 
 	switch {
+	case strings.EqualFold(scheme.Type, "apikey") && scheme.In == "cookie":
+		// apiKey cookie attachment follows the declared type. Scheme keys such
+		// as bearerSession, botSession, and basicSession stay on this path.
+		scoreable = true
+		if cookieCredentialAttached(clientContent, cookieAuthHeaderName(scheme)) {
+			authHeaderMatched = true
+			headerNameMatched = true
+		}
 	case strings.Contains(nameLower, "bot"):
 		scoreable = true
 		if authPrefixLiteralPresent("Bot", clientContent, configContent, authContent) {
@@ -2673,7 +3044,7 @@ func scoreAuthScheme(clientContent, configContent, authContent string, hasStruct
 		// For apiKey schemes, the header value format varies (Bearer, Bot, custom).
 		// Credit authHeaderMatched if the client sets the correct header name,
 		// since that proves the auth plumbing is wired correctly regardless of format.
-		if (scheme.In == "header" || scheme.In == "cookie") && headerName != "" {
+		if scheme.In == "header" && headerName != "" {
 			if headerAssignmentPresent(clientContent, headerName) {
 				authHeaderMatched = true
 			}
@@ -2710,7 +3081,9 @@ func scoreAuthScheme(clientContent, configContent, authContent string, hasStruct
 	}
 
 	// AuthProtocol pattern: generated clients use Header.Set/Add with the expected header name.
-	if headerAssignmentPresent(clientContent, headerName) {
+	// Cookie-carried schemes use cookieCredentialAttached above; a bare
+	// Header.Set("Cookie") string is not enough there.
+	if scheme.In != "cookie" && headerAssignmentPresent(clientContent, headerName) {
 		headerNameMatched = true
 	}
 
@@ -2899,8 +3272,8 @@ func inferredAuthHeaderAssignmentPresent(clientContent string) bool {
 }
 
 var (
-	genericAPIKeyEnvCallRe             = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:=\s*os\.Getenv\("(?:[A-Z][A-Z0-9_]*_)?API_KEY"\)`)
-	directGenericAPIKeyEnvAssignmentRe = regexp.MustCompile(`\.\s*APIKey\s*=\s*os\.Getenv\("(?:[A-Z][A-Z0-9_]*_)?API_KEY"\)`)
+	genericAPIKeyEnvCallRe             = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:=\s*(?:os\.Getenv|cliutil\.EnvOverride)\("(?:[A-Z][A-Z0-9_]*_)?API_KEY"\)`)
+	directGenericAPIKeyEnvAssignmentRe = regexp.MustCompile(`\.\s*APIKey\s*=\s*(?:os\.Getenv|cliutil\.EnvOverride)\("(?:[A-Z][A-Z0-9_]*_)?API_KEY"\)`)
 )
 
 func configReadsAPIKeyEnvForScheme(configContent string, scheme openAPISecurityScheme) bool {
@@ -3309,20 +3682,12 @@ func scoreDeadCode(dir string) int {
 		}
 	}
 
-	funcRe := regexp.MustCompile(`(?m)^func\s+([A-Za-z_]\w*)\s*\(`)
-	funcNames := uniqueMatches(funcRe, helpersContent)
-	otherHelpers := readOtherGoFiles(cliDir, map[string]bool{"helpers.go": true})
-	// Check both other files AND helpers.go itself for intra-file calls.
-	// Use Count >= 2 because the definition itself contributes 1 occurrence of name+"(".
-	allContent := helpersContent + "\n" + otherHelpers
-	for _, name := range funcNames {
-		if isAllowedDeadHelper(name) {
-			continue
-		}
-		if strings.Count(allContent, name+"(") < 2 {
-			deadFunctions++
-		}
-	}
+	useFiles := append(listGoFiles(cliDir), listGoTestFiles(cliDir)...)
+	mcpDir := filepath.Join(dir, "internal", "mcp")
+	useFiles = append(useFiles, listGoFiles(mcpDir)...)
+	useFiles = append(useFiles, listGoTestFiles(mcpDir)...)
+	_, deadNames := scanFuncUses([]string{filepath.Join(cliDir, "helpers.go")}, useFiles)
+	deadFunctions += len(deadNames)
 
 	score := 5 - (deadFlags + deadFunctions)
 	if score < 0 {
@@ -3332,7 +3697,8 @@ func scoreDeadCode(dir string) int {
 }
 
 // sampleCommandFiles reads up to n command files from internal/cli/.
-// If n <= 0, reads all command files.
+// n <= 0 reads all of them. Tests and files with no cobra.Command literal
+// are skipped so they cannot occupy a bounded sample.
 func sampleCommandFiles(dir string, n int) []string {
 	cliDir := filepath.Join(dir, "internal", "cli")
 	entries, err := os.ReadDir(cliDir)
@@ -3341,21 +3707,60 @@ func sampleCommandFiles(dir string, n int) []string {
 	}
 	var files []string
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		if infraAllFiles[e.Name()] {
+		if infraAllFiles[name] {
 			continue
 		}
-		content := readFileContent(filepath.Join(cliDir, e.Name()))
-		if content != "" {
-			files = append(files, content)
+		content := readFileContent(filepath.Join(cliDir, name))
+		if content == "" || !fileHasCobraCommandLiteral(content) {
+			continue
 		}
+		files = append(files, content)
 		if n > 0 && len(files) >= n {
 			break
 		}
 	}
 	return files
+}
+
+// fileHasCobraCommandLiteral reports whether content contains a composite
+// literal of github.com/spf13/cobra Command. The selector is resolved through
+// the file's import specs. Comments, strings, and *cobra.Command signatures
+// do not qualify.
+func fileHasCobraCommandLiteral(content string) bool {
+	file, err := parser.ParseFile(token.NewFileSet(), "", content, parser.SkipObjectResolution)
+	if err != nil {
+		return false
+	}
+	aliases := cobraImportAliases(file)
+	if len(aliases) == 0 {
+		return false
+	}
+	found := false
+	ast.Inspect(file, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		lit, ok := n.(*ast.CompositeLit)
+		if !ok || !compositeLitIsCobraCommand(lit, aliases) {
+			return true
+		}
+		found = true
+		return false
+	})
+	return found
+}
+
+func compositeLitIsCobraCommand(lit *ast.CompositeLit, cobraAliases map[string]bool) bool {
+	sel, ok := lit.Type.(*ast.SelectorExpr)
+	if !ok || sel.Sel == nil || sel.Sel.Name != "Command" {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	return ok && cobraAliases[pkg.Name]
 }
 
 func specPathExists(specPaths []string, actual string) bool {
@@ -3691,14 +4096,14 @@ func buildGapReport(s SteinerScore, unscored []string) []string {
 		{"data_pipeline_integrity", s.DataPipelineIntegrity},
 		{"sync_correctness", s.SyncCorrectness},
 		{"type_fidelity", s.TypeFidelity},
-		{"dead_code", s.DeadCode},
+		{DimDeadCode, s.DeadCode},
 	}
 	for _, d := range dimensions {
 		if _, skip := unscoredSet[d.name]; skip {
 			continue
 		}
 		max := 10
-		if d.name == "type_fidelity" || d.name == "dead_code" {
+		if d.name == DimTypeFidelity || d.name == DimDeadCode {
 			max = 5
 		}
 		if d.score < max/2 {
@@ -3788,8 +4193,16 @@ func writeScorecardMD(sc *Scorecard, pipelineDir string) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Scorecard: %s\n\n", sc.APIName)
 	fmt.Fprintf(&b, "**Overall Grade: %s** (%d%%)\n\n", sc.OverallGrade, sc.Steinberger.Percentage)
+	infraMax, domainMax := ScorecardTierDenominators(sc)
+	fmt.Fprintf(&b, "Denominator: infrastructure %d, domain %d\n\n", infraMax, domainMax)
+	if sc.Steinberger.CalibrationNote != "" {
+		fmt.Fprintf(&b, "Calibration: %s\n\n", sc.Steinberger.CalibrationNote)
+	}
 	if len(sc.UnscoredDimensions) > 0 {
 		fmt.Fprintf(&b, "Unscored dimensions omitted from the total denominator: %s\n\n", strings.Join(sc.UnscoredDimensions, ", "))
+	}
+	if len(sc.UnverifiedDimensions) > 0 {
+		fmt.Fprintf(&b, "Unverified dimensions require evidence before ship: %s\n\n", strings.Join(sc.UnverifiedDimensions, ", "))
 	}
 
 	// Steinberger dimensions table
@@ -3838,6 +4251,10 @@ func writeScorecardMD(sc *Scorecard, pipelineDir string) error {
 		{"Dead Code", s.DeadCode},
 	}
 	for _, d := range typeDimensions {
+		if sc.IsDimensionUnscored(strings.ToLower(strings.ReplaceAll(d.name, " ", "_"))) {
+			fmt.Fprintf(&b, "| %s | N/A |\n", d.name)
+			continue
+		}
 		bar := strings.Repeat("#", d.score) + strings.Repeat(".", 5-d.score)
 		fmt.Fprintf(&b, "| %s | %d/5 %s |\n", d.name, d.score, bar)
 	}

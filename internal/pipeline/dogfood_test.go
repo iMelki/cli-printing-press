@@ -1,10 +1,12 @@
 package pipeline
 
 import (
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -45,6 +47,11 @@ func configure(flags *rootFlags) {
 func usedHelper() {}
 func deadHelper() {}
 func boundCtx() {}
+func writeHarnessRefusal() {}
+func novelAuthHeader() {}
+func declarePlatformAnalytics() {}
+func resolvePlatformWindow() {}
+func filterFields() {}
 `)
 	writeTestFile(t, filepath.Join(dir, "internal", "cli", "users_list.go"), `package cli
 func usersList() {
@@ -406,6 +413,101 @@ components:
 	assert.Empty(t, report.OAuthScopeCoverage.Violations)
 }
 
+func TestRunDogfoodOAuthScopeCoverageReadsClientCredentialsScopeHelper(t *testing.T) {
+	dir, specPath := writeOAuthScopeCoverageFixture(t, `package cli
+import (
+	"net/url"
+	"os"
+)
+
+func resolveClientCredentialsScope() string {
+	if scope := os.Getenv("VIDEOS_OAUTH_SCOPE"); scope != "" {
+		return scope
+	}
+	return "all"
+}
+
+func mintClientCredentialsToken() {
+	form := url.Values{}
+	if scope := resolveClientCredentialsScope(); scope != "" {
+		form.Set("scope", scope)
+	}
+}
+`, `openapi: 3.0.0
+info:
+  title: Videos API
+  version: "1.0"
+servers:
+  - url: https://api.example.com
+paths:
+  /analytics:
+    get:
+      operationId: listAnalytics
+      security:
+        - OAuth2: [all]
+      responses:
+        "200":
+          description: ok
+components:
+  securitySchemes:
+    OAuth2:
+      type: oauth2
+      flows:
+        clientCredentials:
+          tokenUrl: https://example.com/token
+          scopes:
+            all: Full access
+`)
+
+	report, err := RunDogfood(dir, specPath)
+	require.NoError(t, err)
+
+	assert.Equal(t, 1, report.OAuthScopeCoverage.Checked)
+	assert.Equal(t, 1, report.OAuthScopeCoverage.Covered)
+	assert.Empty(t, report.OAuthScopeCoverage.Violations)
+}
+
+func TestRunDogfoodOAuthScopeCoverageIgnoresUnwiredClientCredentialsScopeHelper(t *testing.T) {
+	dir, specPath := writeOAuthScopeCoverageFixture(t, `package cli
+func resolveClientCredentialsScope() string {
+	return "all"
+}
+`, `openapi: 3.0.0
+info:
+  title: Videos API
+  version: "1.0"
+servers:
+  - url: https://api.example.com
+paths:
+  /analytics:
+    get:
+      operationId: listAnalytics
+      security:
+        - OAuth2: [all]
+      responses:
+        "200":
+          description: ok
+components:
+  securitySchemes:
+    OAuth2:
+      type: oauth2
+      flows:
+        clientCredentials:
+          tokenUrl: https://example.com/token
+          scopes:
+            all: Full access
+`)
+
+	report, err := RunDogfood(dir, specPath)
+	require.NoError(t, err)
+
+	assert.Equal(t, "FAIL", report.Verdict)
+	assert.Equal(t, 1, report.OAuthScopeCoverage.Checked)
+	assert.Equal(t, 0, report.OAuthScopeCoverage.Covered)
+	require.Len(t, report.OAuthScopeCoverage.Violations, 1)
+	assert.Equal(t, "generated auth files declare no OAuth scopes", report.OAuthScopeCoverage.Detail)
+}
+
 func TestRunDogfoodOAuthScopeCoverageIgnoresUnjoinedScopesVariable(t *testing.T) {
 	dir, specPath := writeOAuthScopeCoverageFixture(t, `package cli
 func helper() {
@@ -446,7 +548,7 @@ components:
 	assert.Equal(t, 1, report.OAuthScopeCoverage.Checked)
 	assert.Equal(t, 0, report.OAuthScopeCoverage.Covered)
 	require.Len(t, report.OAuthScopeCoverage.Violations, 1)
-	assert.Equal(t, "generated auth.go declares no OAuth scopes", report.OAuthScopeCoverage.Detail)
+	assert.Equal(t, "generated auth files declare no OAuth scopes", report.OAuthScopeCoverage.Detail)
 }
 
 func TestRunDogfoodOAuthScopeCoverageSurvivesUndefinedNonOAuthScheme(t *testing.T) {
@@ -493,6 +595,74 @@ components:
 	require.Len(t, report.OAuthScopeCoverage.Violations, 1)
 	assert.Equal(t, "GET /analytics", report.OAuthScopeCoverage.Violations[0].Endpoint)
 	assert.Equal(t, []string{"yt-analytics.readonly"}, report.OAuthScopeCoverage.Violations[0].RequiredScopes)
+}
+
+func TestRunDogfoodOAuthScopeCoverageSkipsResolvedAPIKeyAuth(t *testing.T) {
+	dir, specPath := writeOAuthScopeCoverageFixture(t, `package cli
+func authLogin() {}
+`, `openapi: 3.0.0
+info:
+  title: Videos API
+  version: "1.0"
+servers:
+  - url: https://api.example.com
+paths:
+  /videos:
+    get:
+      operationId: listVideos
+      responses:
+        "200":
+          description: ok
+  /analytics:
+    get:
+      operationId: listAnalytics
+      security:
+        - OAuth2: [yt-analytics.readonly]
+      responses:
+        "200":
+          description: ok
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+    OAuth2:
+      type: oauth2
+      flows:
+        authorizationCode:
+          authorizationUrl: https://example.com/auth
+          tokenUrl: https://example.com/token
+          scopes:
+            yt-analytics.readonly: Analytics read access
+`)
+	require.NoError(t, WriteCLIManifest(dir, CLIManifest{
+		SchemaVersion:  CurrentCLIManifestSchemaVersion,
+		APIName:        "videos",
+		CLIName:        "videos-pp-cli",
+		AuthType:       "api_key",
+		AuthPreference: "ApiKeyAuth",
+	}))
+	writeTestFile(t, filepath.Join(dir, "internal", "client", "client.go"), `package client
+func addAuth(req interface{ HeaderSet(string, string) }, authHeader string) {
+	req.HeaderSet("X-API-Key", authHeader)
+}
+func wire(req *request, authHeader string) {
+	req.Header.Set("X-API-Key", authHeader)
+}
+type request struct{ Header header }
+type header struct{}
+func (header) Set(string, string) {}
+`)
+
+	report, err := RunDogfood(dir, specPath)
+	require.NoError(t, err)
+
+	assert.NotEqual(t, "FAIL", report.Verdict, report.Issues)
+	assert.True(t, report.OAuthScopeCoverage.Skipped)
+	assert.Empty(t, report.OAuthScopeCoverage.Violations)
+	assert.Contains(t, report.OAuthScopeCoverage.Detail, "resolved auth type api_key")
+	assert.NotContains(t, report.Issues, "OAuth scope coverage missing for 1 endpoint(s)")
 }
 
 func TestLoadOpenAPISpecCollectsRootOAuthScopeRequirements(t *testing.T) {
@@ -649,6 +819,7 @@ func defaultSyncResources() []string {
 
 	result := checkPipelineIntegrity(dir)
 	assert.True(t, result.SyncFileEmitted, "sync.go was written")
+	assert.True(t, result.SyncCallsDomain)
 	assert.False(t, result.SyncResourcesPresent, "defaultSyncResources is empty")
 	assert.Contains(t, result.Detail, "defaultSyncResources empty")
 }
@@ -677,8 +848,79 @@ func defaultSyncResources() []string {
 
 	result := checkPipelineIntegrity(dir)
 	assert.True(t, result.SyncFileEmitted)
+	assert.True(t, result.SyncCallsDomain)
 	assert.True(t, result.SyncResourcesPresent)
 	assert.NotContains(t, result.Detail, "defaultSyncResources empty")
+}
+
+func TestCheckPipelineIntegrityClassifiesGenericAndMissingUpsert(t *testing.T) {
+	tests := []struct {
+		name        string
+		syncSource  string
+		wantGeneric bool
+		wantDetail  string
+	}{
+		{
+			name:        "generic Upsert",
+			syncSource:  "package cli\nfunc sync(db DB) { db.Upsert(\"users\") }\n",
+			wantGeneric: true,
+			wantDetail:  "sync uses generic Upsert only",
+		},
+		{
+			name:       "no Upsert",
+			syncSource: "package cli\nfunc sync() {}\n",
+			wantDetail: "sync Upsert calls not found",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cliDir := filepath.Join(dir, "internal", "cli")
+			require.NoError(t, os.MkdirAll(cliDir, 0o755))
+			writeTestFile(t, filepath.Join(cliDir, "sync.go"), tc.syncSource)
+
+			result := checkPipelineIntegrity(dir)
+			assert.True(t, result.SyncFileEmitted)
+			assert.False(t, result.SyncFileReadError)
+			assert.False(t, result.SyncCallsDomain)
+			assert.Equal(t, tc.wantGeneric, result.SyncCallsGeneric)
+			assert.Contains(t, result.Detail, tc.wantDetail)
+		})
+	}
+}
+
+func TestCheckPipelineIntegrityWithoutSyncFileOmitsSyncDetail(t *testing.T) {
+	dir := t.TempDir()
+	cliDir := filepath.Join(dir, "internal", "cli")
+	require.NoError(t, os.MkdirAll(cliDir, 0o755))
+
+	result := checkPipelineIntegrity(dir)
+	assert.False(t, result.SyncFileEmitted)
+	assert.False(t, result.SyncFileReadError)
+	assert.NotContains(t, result.Detail, "sync Upsert calls not found")
+}
+
+func TestCheckPipelineIntegrityReportsUnreadableSyncFile(t *testing.T) {
+	dir := t.TempDir()
+	cliDir := filepath.Join(dir, "internal", "cli")
+	require.NoError(t, os.MkdirAll(cliDir, 0o755))
+	// A directory at the generated sync.go path is reliably unreadable via
+	// os.ReadFile across platforms, including when tests run as root.
+	require.NoError(t, os.Mkdir(filepath.Join(cliDir, "sync.go"), 0o755))
+
+	result := checkPipelineIntegrity(dir)
+	assert.True(t, result.SyncFileEmitted)
+	assert.True(t, result.SyncFileReadError)
+	assert.Contains(t, result.Detail, "sync.go could not be read")
+	encoded, err := json.Marshal(result)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"sync_file_read_error":true`)
+	assert.Contains(t, collectDogfoodIssues(&DogfoodReport{PipelineCheck: result}, true), "sync.go could not be read")
+	assert.NotContains(t, collectDogfoodIssues(&DogfoodReport{PipelineCheck: result}, true), "sync Upsert calls not found")
+	assert.NotContains(t, collectDogfoodIssues(&DogfoodReport{PipelineCheck: result}, true), "defaultSyncResources empty")
+	passingReport := passingDogfoodReport()
+	passingReport.PipelineCheck = result
+	assert.Equal(t, DogfoodVerdictWarn, deriveDogfoodVerdict(passingReport, false))
 }
 
 func TestHasPopulatedSyncResources(t *testing.T) {
@@ -754,7 +996,16 @@ func TestDeriveDogfoodVerdict(t *testing.T) {
 
 	report.DeadFuncs.Dead = 0
 	report.PipelineCheck.SyncCallsDomain = false
+	assert.Equal(t, "PASS", deriveDogfoodVerdict(report, true), "a CLI without a sync command should not get a sync warning")
+	assert.NotContains(t, collectDogfoodIssues(report, true), "sync uses generic Upsert only")
+
+	report.PipelineCheck.SyncFileEmitted = true
+	report.PipelineCheck.SyncCallsGeneric = true
 	assert.Equal(t, "WARN", deriveDogfoodVerdict(report, true))
+	assert.Contains(t, collectDogfoodIssues(report, true), "sync uses generic Upsert only")
+
+	report.PipelineCheck.SyncCallsGeneric = false
+	assert.Contains(t, collectDogfoodIssues(report, true), "sync Upsert calls not found")
 
 	report.PipelineCheck.SyncCallsDomain = true
 	assert.Equal(t, "PASS", deriveDogfoodVerdict(report, true))
@@ -792,11 +1043,251 @@ func TestDeriveDogfoodVerdict_FailsOnMissingDataSourceStrategy(t *testing.T) {
 		MissingDataSourceStrategy: []ReimplementationFinding{{
 			Command: "id-hunt",
 			File:    "id_hunt.go",
-			Reason:  "missing // pp:data-source <auto|local|live> annotation",
+			Reason:  "missing // pp:data-source <auto|local|live|computed> annotation",
 		}},
 	}
 
 	assert.Equal(t, "FAIL", deriveDogfoodVerdict(report, false))
+}
+
+func TestDeriveDogfoodVerdict_FailsOnAuthGetenv(t *testing.T) {
+	report := passingDogfoodReport()
+	report.ReimplementationCheck = ReimplementationCheckResult{
+		Checked: 1,
+		AuthGetenv: []ReimplementationFinding{{
+			Command: "live",
+			File:    "live.go",
+			Reason:  `os.Getenv("DAZN_TOKEN") bypasses credentials saved by auth login / set-token; use config.Load + AuthHeader() or novelAuthHeader(flags)`,
+		}},
+	}
+
+	assert.Equal(t, "FAIL", deriveDogfoodVerdict(report, false))
+	issues := collectDogfoodIssues(report, false)
+	assert.Contains(t, issues, `1/1 novel features read auth via os.Getenv: live (live.go) — os.Getenv("DAZN_TOKEN") bypasses credentials saved by auth login / set-token; use config.Load + AuthHeader() or novelAuthHeader(flags)`)
+}
+
+func TestCheckDescriptionDriftFlagsManifestAndRootShort(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "internal", "cli"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, CLIManifestFilename), []byte(`{
+  "schema_version": 1,
+  "description": "Old stale headline"
+}
+`), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "internal", "cli", "root.go"), []byte(`package cli
+
+import "github.com/spf13/cobra"
+
+func newRootCmd() *cobra.Command {
+	return &cobra.Command{
+		Use: "example",
+		Short: "Old stale headline",
+	}
+}
+`), 0o644))
+
+	researchDir := t.TempDir()
+	require.NoError(t, writeResearchJSON(&ResearchResult{
+		Narrative: &ReadmeNarrative{
+			Headline: "Fresh headline from research",
+		},
+	}, researchDir))
+
+	got := checkDescriptionDrift(dir, researchDir, "")
+	require.Len(t, got.Findings, 2)
+	assert.Equal(t, "Fresh headline from research", got.Expected)
+	assert.Contains(t, got.Findings[0].Actual, "Old stale headline")
+	assert.Equal(t, "FAIL", deriveDogfoodVerdict(&DogfoodReport{
+		PipelineCheck:         PipelineResult{SyncCallsDomain: true, SyncResourcesPresent: true},
+		DescriptionDriftCheck: &got,
+	}, false))
+}
+
+func writeRootGo(t *testing.T, dir, short string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "internal", "cli"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "internal", "cli", "root.go"), []byte(`package cli
+
+import "github.com/spf13/cobra"
+
+func newRootCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "example",
+		Short: `+"`"+short+"`"+`,
+	}
+}
+`), 0o644))
+}
+
+func writeManifestDescription(t *testing.T, dir, desc string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, CLIManifestFilename), []byte(`{"schema_version":1,"description":"`+desc+`"}`+"\n"), 0o644))
+}
+
+// TestCheckDescriptionDriftCLIDescriptionVariants verifies that a root.Short
+// rendered from spec's cli_description is accepted as long as the generated
+// code is untouched, even when cli_description and narrative.headline differ.
+func TestCheckDescriptionDriftCLIDescriptionVariants(t *testing.T) {
+	const headline = "Headline from research"
+
+	tests := []struct {
+		name           string
+		cliDescription string // spec's cli_description
+		rootShort      string // Short in root.go (what the template emits)
+		wantFindings   int
+	}{
+		{
+			name:           "cli_description empty, root.Short equals headline",
+			cliDescription: "",
+			rootShort:      headline,
+			wantFindings:   0,
+		},
+		{
+			name:           "cli_description equals headline, root.Short equals headline",
+			cliDescription: headline,
+			rootShort:      headline,
+			wantFindings:   0,
+		},
+		{
+			name:           "cli_description distinct from headline, root.Short is rendered cli_description",
+			cliDescription: "Distinct one-liner from the spec",
+			rootShort:      "Distinct one-liner from the spec",
+			wantFindings:   0,
+		},
+		{
+			name:           "cli_description with backtick, root.Short has apostrophe (goRawSafe)",
+			cliDescription: "The `--agent` flag CLI",
+			rootShort:      "The '--agent' flag CLI",
+			wantFindings:   0,
+		},
+		{
+			name:           "cli_description distinct, root.Short hand-edited to unrelated text",
+			cliDescription: "Distinct one-liner from the spec",
+			rootShort:      "Completely unrelated hand-edited text",
+			wantFindings:   1,
+		},
+		{
+			name:           "cli_description empty, root.Short unrelated to headline",
+			cliDescription: "",
+			rootShort:      "Completely unrelated hand-edited text",
+			wantFindings:   1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeRootGo(t, dir, tc.rootShort)
+			writeManifestDescription(t, dir, headline)
+			researchDir := t.TempDir()
+			require.NoError(t, writeResearchJSON(&ResearchResult{
+				Narrative: &ReadmeNarrative{Headline: headline},
+			}, researchDir))
+
+			got := checkDescriptionDrift(dir, researchDir, tc.cliDescription)
+			rootFindings := 0
+			for _, f := range got.Findings {
+				if f.Surface == "root.Short" {
+					rootFindings++
+				}
+			}
+			assert.Equal(t, tc.wantFindings, rootFindings, "root.Short findings mismatch")
+		})
+	}
+}
+
+// TestRenderRootShortFromCLIDescription verifies the helper matches the
+// truncateWords+goRawSafe logic in root.go.tmpl.
+func TestRenderRootShortFromCLIDescription(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"empty", "", ""},
+		{"short no backtick", "Short string", "Short string"},
+		{"backtick replaced", "The `--flag` option", "The '--flag' option"},
+		{"exactly 200 runes", strings.Repeat("b", 200), strings.Repeat("b", 200)},
+		{"over 200 runes clips at word", "word " + strings.Repeat("x", 300), "word…"},
+		{"multibyte runes counted by rune not byte", "α " + strings.Repeat("β", 300), "α…"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := renderRootShortFromCLIDescription(tc.input)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestDogfoodExampleCoverageUnderivableInputs(t *testing.T) {
+	exampleless := []string{"comments create", "items get", "videos get"}
+	for _, tc := range []struct {
+		name    string
+		spec    string
+		tested  int
+		missing []string
+		omitted []string
+	}{
+		{
+			name: "omitted underivable inputs excluded",
+			spec: examplelessLiveDogfoodSpec, tested: 1, omitted: exampleless,
+		},
+		{
+			name:   "derivable inputs without examples still missing",
+			spec:   strings.ReplaceAll(examplelessLiveDogfoodSpec, "required: true", "required: true\n            example: concrete-value"),
+			tested: 4, missing: exampleless,
+		},
+		{
+			name:   "no spec preserves coverage",
+			tested: 4, missing: exampleless,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(dir, "cmd", "fixture-pp-cli"), 0o755))
+			writeTestFile(t, filepath.Join(dir, "go.mod"), "module example.com/fixture\n\ngo 1.24.0\n")
+			writeTestFile(t, filepath.Join(dir, "cmd", "fixture-pp-cli", "main.go"), `package main
+import (
+    "fmt"
+    "os"
+    "strings"
+)
+func main() {
+    args := strings.Join(os.Args[1:], " ")
+    if args == "agent-context" {
+        fmt.Println(`+"`"+`{"commands":[
+            {"name":"comments","subcommands":[{"name":"create","annotations":{"pp:endpoint":"comments.create"}}]},
+            {"name":"items","subcommands":[
+                {"name":"get","annotations":{"pp:endpoint":"items.get"}},
+                {"name":"list","annotations":{"pp:endpoint":"items.list"}}
+            ]},
+            {"name":"videos","subcommands":[{"name":"get","annotations":{"pp:endpoint":"videos.get"}}]}
+        ]}`+"`"+`)
+        return
+    }
+    fmt.Println("Usage:\n  fixture-pp-cli " + args)
+    if args == "items list --help" {
+        fmt.Println("\nExamples:\n  fixture-pp-cli items list\n\nFlags:\n  --help   help")
+    }
+}
+`)
+			var specPath string
+			if tc.spec != "" {
+				specPath = filepath.Join(dir, "spec.yaml")
+				writeTestFile(t, specPath, tc.spec)
+			}
+			report, err := RunDogfood(dir, specPath)
+			require.NoError(t, err)
+			result := report.ExampleCheck
+			require.False(t, result.Skipped, result.Detail)
+			assert.Equal(t, tc.tested, result.Tested)
+			assert.Equal(t, 1, result.WithExamples)
+			assert.Equal(t, 1, result.ValidExamples)
+			assert.Equal(t, tc.missing, result.Missing)
+			assert.Equal(t, tc.omitted, result.OmittedUnderivable)
+			assert.Equal(t, len(tc.missing) > 0, slices.Contains(report.Issues, "25% example coverage"))
+		})
+	}
 }
 
 func TestExtractExamplesSection(t *testing.T) {
@@ -1015,7 +1506,7 @@ func TestCheckCommandTree_IndirectWiring(t *testing.T) {
 	require.NoError(t, os.MkdirAll(cliDir, 0o755))
 
 	// Test indirect wiring: sub := newXxxCmd(flags); cmd.AddCommand(sub)
-	// This pattern is used by command_promoted.go.tmpl for multi-endpoint subresources.
+	// The command-tree audit supports this valid hand-authored wiring shape.
 	writeTestFile(t, filepath.Join(cliDir, "root.go"), `package cli
 func newRootCmd() {
 	rootCmd.AddCommand(newParentCmd(&flags))
@@ -1202,6 +1693,71 @@ func (c *Config) AuthHeader() string {
 	result := checkAuth(dir, apispec.AuthConfig{Type: "bearer_token", Format: "Bearer {token}"})
 	assert.True(t, result.Match)
 	assert.Equal(t, "Bearer ", result.GeneratedFmt)
+}
+
+func TestCheckAuthRecognizesBearerTokenPrefixOverride(t *testing.T) {
+	dir := t.TempDir()
+
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "internal", "client"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "internal", "config"), 0o755))
+
+	writeTestFile(t, filepath.Join(dir, "internal", "client", "client.go"), `package client
+func authHeader() string { return configAuthHeader() }
+`)
+	writeTestFile(t, filepath.Join(dir, "internal", "config", "config.go"), `package config
+func (c *Config) AuthHeader() string {
+	return "Token " + c.Token
+}
+`)
+
+	result := checkAuth(dir, apispec.AuthConfig{Type: "bearer_token", Prefix: "Token"})
+	assert.True(t, result.Match)
+	assert.Equal(t, "Token ", result.GeneratedFmt)
+	assert.Contains(t, result.SpecScheme, `"Token " prefix`)
+}
+
+func TestCheckAuthMakesFormatOverPrefixPrecedenceExplicit(t *testing.T) {
+	dir := t.TempDir()
+
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "internal", "client"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "internal", "config"), 0o755))
+
+	writeTestFile(t, filepath.Join(dir, "internal", "client", "client.go"), `package client
+func authHeader() string { return configAuthHeader() }
+`)
+	writeTestFile(t, filepath.Join(dir, "internal", "config", "config.go"), `package config
+func (c *Config) AuthHeader() string {
+	return applyAuthFormat("Bearer {token}", map[string]string{"token": c.Token})
+}
+`)
+
+	result := checkAuth(dir, apispec.AuthConfig{Type: "bearer_token", Prefix: "Token", Format: "Bearer {token}"})
+	assert.True(t, result.Match)
+	assert.Equal(t, "Bearer ", result.GeneratedFmt)
+	assert.Contains(t, result.SpecScheme, `auth.format`)
+	assert.Contains(t, result.SpecScheme, `auth.prefix "Token" ignored`)
+	assert.Contains(t, result.Detail, `auth.format "Bearer" overrides auth.prefix "Token"`)
+}
+
+func TestCheckAuthRejectsBearerTokenPrefixMismatch(t *testing.T) {
+	dir := t.TempDir()
+
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "internal", "client"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "internal", "config"), 0o755))
+
+	writeTestFile(t, filepath.Join(dir, "internal", "client", "client.go"), `package client
+func authHeader() string { return configAuthHeader() }
+`)
+	writeTestFile(t, filepath.Join(dir, "internal", "config", "config.go"), `package config
+func (c *Config) AuthHeader() string {
+	return "Token " + c.Token
+}
+`)
+
+	result := checkAuth(dir, apispec.AuthConfig{Type: "bearer_token", Prefix: "Bearer"})
+	assert.False(t, result.Match)
+	assert.Equal(t, "Token ", result.GeneratedFmt)
+	assert.Contains(t, result.Detail, `spec expects "Bearer" but generated client uses "Token"`)
 }
 
 func TestCheckAuthRecognizesHeaderAPIKey(t *testing.T) {
@@ -1492,6 +2048,7 @@ paths:
 
 	preferred, err := loadDogfoodOpenAPISpec(specPath, "ApiKeyAuth")
 	require.NoError(t, err)
+	require.NotNil(t, preferred.Parsed)
 	assert.Equal(t, "api_key", preferred.Auth.Type)
 	assert.Equal(t, "ApiKeyAuth", preferred.Auth.Scheme)
 	assert.Equal(t, "x-api-key", preferred.Auth.Header)
@@ -1559,6 +2116,43 @@ func TestCheckNovelFeatures(t *testing.T) {
 		require.NoError(t, writeResearchJSON(research, researchDir))
 		result := checkNovelFeatures(t.TempDir(), researchDir)
 		assert.True(t, result.Skipped)
+	})
+
+	t.Run("finds parent research without an explicit directory", func(t *testing.T) {
+		runRoot := t.TempDir()
+		workingDir := filepath.Join(runRoot, "working")
+		cliDir := filepath.Join(workingDir, "demo-pp-cli")
+		cliCodeDir := filepath.Join(cliDir, "internal", "cli")
+		require.NoError(t, os.MkdirAll(cliCodeDir, 0o755))
+		t.Chdir(workingDir)
+		writeTestFile(t, filepath.Join(cliCodeDir, "health.go"),
+			`package cli
+func newHealthCmd() *cobra.Command {
+	return &cobra.Command{Use: "health"}
+}`)
+
+		research := &ResearchResult{
+			APIName: "demo",
+			NovelFeatures: []NovelFeature{
+				{Name: "Health dashboard", Command: "health"},
+			},
+		}
+		require.NoError(t, writeResearchJSON(research, runRoot))
+		manifestData, err := json.Marshal(CLIManifest{APIName: "demo", RunID: "dogfood-run"})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(cliDir, CLIManifestFilename), manifestData, 0o644))
+		stateData, err := json.Marshal(PipelineState{
+			APIName:    "demo",
+			RunID:      "dogfood-run",
+			WorkingDir: cliDir,
+		})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(runRoot, "state.json"), stateData, 0o644))
+
+		result := checkNovelFeatures("demo-pp-cli", "")
+		assert.False(t, result.Skipped)
+		assert.Equal(t, 1, result.Planned)
+		assert.Equal(t, 1, result.Found)
 	})
 
 	t.Run("finds matching commands", func(t *testing.T) {
@@ -2323,17 +2917,25 @@ func context() map[string]any {
 }
 `)
 
-	artifacts, err := SyncCLITranscendenceDocs(cliDir, []NovelFeature{{
+	features := []NovelFeature{{
 		Name:         "Fresh insight",
 		Command:      "fresh scan",
 		Description:  "Fresh copy from research",
 		Rationale:    "Requires current research",
 		WhyItMatters: "Agents get the current path",
 		Group:        "Analysis",
-	}})
-	require.NoError(t, err)
+	}}
+
+	var stderr string
+	artifacts := captureStderr(t, &stderr, func() []syncedArtifact {
+		got, syncErr := SyncCLITranscendenceDocs(cliDir, features)
+		require.NoError(t, syncErr)
+		return got
+	})
 	assert.Contains(t, artifacts, syncedArtifact{Path: filepath.Join("internal", "cli", "which.go"), Detail: "whichIndex"})
-	assert.Contains(t, artifacts, syncedArtifact{Path: filepath.Join("internal", "mcp", "tools.go"), Detail: "command_mirror_capabilities"})
+	assert.NotContains(t, artifacts, syncedArtifact{Path: filepath.Join("internal", "mcp", "tools.go"), Detail: "command_mirror_capabilities"})
+	assert.Contains(t, stderr, "dogfood: left unmodified "+filepath.Join("internal", "mcp", "tools.go")+" (command_mirror_capabilities)")
+	assert.Contains(t, stderr, "on-disk block differs from research.json")
 
 	whichData, err := os.ReadFile(filepath.Join(cliDir, "internal", "cli", "which.go"))
 	require.NoError(t, err)
@@ -2345,11 +2947,133 @@ func context() map[string]any {
 	mcpData, err := os.ReadFile(filepath.Join(cliDir, "internal", "mcp", "tools.go"))
 	require.NoError(t, err)
 	mcp := string(mcpData)
+	assert.Contains(t, mcp, `"name": "Old"`)
+	assert.Contains(t, mcp, `"command": "old"`)
+	assert.Contains(t, mcp, "old copy")
+	assert.Contains(t, mcp, `{"topic": "Resource discovery", "insight": "Use the target site's resource hierarchy before narrowing to records."}`)
+	assert.NotContains(t, mcp, `"name": "Fresh insight"`)
+}
+
+func TestSyncCLITranscendenceDocsOverwritesCommandMirrorWhenRequested(t *testing.T) {
+	cliDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(cliDir, "internal", "mcp"), 0o755))
+	writeTestFile(t, filepath.Join(cliDir, "internal", "mcp", "tools.go"), `package mcp
+
+func context() map[string]any {
+	return map[string]any{
+		"command_mirror_capabilities": []map[string]string{
+			{"name": "Old", "tool": "watch_run", "cli_command": "watch run", "description": "hand-corrected", "rationale": "", "via": "mcp-command-mirror"},
+		},
+		"playbook": []map[string]string{
+			{"topic": "Resource discovery", "insight": "Use the target site's resource hierarchy before narrowing to records."},
+		},
+	}
+}
+`)
+
+	artifacts, err := syncCLITranscendenceDocs(cliDir, []NovelFeature{{
+		Name:        "Fresh insight",
+		Command:     "fresh scan",
+		Description: "Fresh copy from research",
+		Rationale:   "Requires current research",
+	}}, true, false)
+	require.NoError(t, err)
+	assert.Contains(t, artifacts, syncedArtifact{Path: filepath.Join("internal", "mcp", "tools.go"), Detail: "command_mirror_capabilities"})
+
+	mcpData, err := os.ReadFile(filepath.Join(cliDir, "internal", "mcp", "tools.go"))
+	require.NoError(t, err)
+	mcp := string(mcpData)
 	assert.Contains(t, mcp, `"name": "Fresh insight"`)
 	assert.Contains(t, mcp, `"command": "fresh scan"`)
 	assert.Contains(t, mcp, `{"topic": "Resource discovery", "insight": "Use the target site's resource hierarchy before narrowing to records."}`)
-	assert.NotContains(t, mcp, `"topic": "Fresh insight"`)
-	assert.NotContains(t, mcp, "old copy")
+	assert.NotContains(t, mcp, `"tool": "watch_run"`)
+	assert.NotContains(t, mcp, "hand-corrected")
+}
+
+func TestSyncCLITranscendenceDocsLeavesMatchingCommandMirrorQuiet(t *testing.T) {
+	cliDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(cliDir, "internal", "mcp"), 0o755))
+	features := []NovelFeature{{
+		Name:        "Health",
+		Command:     "health",
+		Description: "See scheduling health",
+		Rationale:   "One command",
+	}}
+	matching := "package mcp\n\nfunc context() map[string]any {\n\treturn map[string]any{\n\t\t" +
+		renderMCPCommandMirrorCapabilities(features) + "\n\t}\n}\n"
+	writeTestFile(t, filepath.Join(cliDir, "internal", "mcp", "tools.go"), matching)
+
+	var stderr string
+	artifacts := captureStderr(t, &stderr, func() []syncedArtifact {
+		got, syncErr := SyncCLITranscendenceDocs(cliDir, features)
+		require.NoError(t, syncErr)
+		return got
+	})
+	assert.NotContains(t, artifacts, syncedArtifact{Path: filepath.Join("internal", "mcp", "tools.go"), Detail: "command_mirror_capabilities"})
+	assert.NotContains(t, stderr, "left unmodified")
+	assert.NotContains(t, stderr, "command_mirror_capabilities")
+
+	mcpData, err := os.ReadFile(filepath.Join(cliDir, "internal", "mcp", "tools.go"))
+	require.NoError(t, err)
+	assert.Equal(t, matching, string(mcpData))
+}
+
+func TestCheckNovelFeaturesLeavesHandCorrectedCommandMirrorUnmodified(t *testing.T) {
+	cliDir := t.TempDir()
+	cliCodeDir := filepath.Join(cliDir, "internal", "cli")
+	require.NoError(t, os.MkdirAll(cliCodeDir, 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(cliDir, "internal", "mcp"), 0o755))
+	writeTestFile(t, filepath.Join(cliCodeDir, "watch.go"),
+		`package cli
+func newWatchCmd() *cobra.Command {
+	return &cobra.Command{Use: "watch"}
+}`)
+	handCorrected := `package mcp
+
+func context() map[string]any {
+	return map[string]any{
+		"command_mirror_capabilities": []map[string]string{
+			{"name": "Watch & Diff query salvate", "tool": "watch_run", "cli_command": "watch run", "description": "Re-run a saved watch.", "rationale": "", "via": "mcp-command-mirror"},
+		},
+	}
+}
+`
+	writeTestFile(t, filepath.Join(cliDir, "internal", "mcp", "tools.go"), handCorrected)
+
+	researchDir := t.TempDir()
+	require.NoError(t, writeResearchJSON(&ResearchResult{
+		APIName: "test",
+		NovelFeatures: []NovelFeature{{
+			Name:        "Watch & Diff query salvate",
+			Command:     "watch",
+			Description: "Re-run a saved watch.",
+		}},
+	}, researchDir))
+
+	var stderr string
+	result := captureStderr(t, &stderr, func() NovelFeaturesCheckResult {
+		return checkNovelFeatures(cliDir, researchDir)
+	})
+	assert.Equal(t, 1, result.Found)
+	assert.Contains(t, stderr, "dogfood: left unmodified "+filepath.Join("internal", "mcp", "tools.go")+" (command_mirror_capabilities)")
+	assert.NotContains(t, stderr, "dogfood: synced "+filepath.Join("internal", "mcp", "tools.go")+" (command_mirror_capabilities)")
+
+	mcpData, err := os.ReadFile(filepath.Join(cliDir, "internal", "mcp", "tools.go"))
+	require.NoError(t, err)
+	assert.Equal(t, handCorrected, string(mcpData))
+
+	stderr = ""
+	_ = captureStderr(t, &stderr, func() NovelFeaturesCheckResult {
+		return checkNovelFeaturesOpts(cliDir, researchDir, true)
+	})
+	assert.Contains(t, stderr, "dogfood: synced "+filepath.Join("internal", "mcp", "tools.go")+" (command_mirror_capabilities)")
+	assert.NotContains(t, stderr, "left unmodified")
+
+	mcpData, err = os.ReadFile(filepath.Join(cliDir, "internal", "mcp", "tools.go"))
+	require.NoError(t, err)
+	mcp := string(mcpData)
+	assert.Contains(t, mcp, `"command": "watch"`)
+	assert.NotContains(t, mcp, `"tool": "watch_run"`)
 }
 
 func TestSyncCLITranscendenceDocsWarnsBeforeDroppingDocumentedCommands(t *testing.T) {
@@ -2832,6 +3556,35 @@ func runCmd() {
 
 	result := checkDeadFunctions(dir)
 	assert.Equal(t, 3, result.Total)
+	assert.Equal(t, 0, result.Dead)
+	assert.Empty(t, result.Items)
+}
+
+func TestDeadFunctions_CalledFromMCPPackage(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "internal", "cli"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "internal", "mcp"), 0o755))
+
+	writeTestFile(t, filepath.Join(dir, "internal", "cli", "helpers.go"), `package cli
+
+func MCPStorePath() (string, error) {
+	return "data.db", nil
+}
+`)
+	writeTestFile(t, filepath.Join(dir, "internal", "cli", "cmd.go"), `package cli
+
+func runCmd() {
+}
+`)
+	writeTestFile(t, filepath.Join(dir, "internal", "mcp", "tools.go"), `package mcp
+
+func mcpDBPath() (string, error) {
+	return cli.MCPStorePath()
+}
+`)
+
+	result := checkDeadFunctions(dir)
+	assert.Equal(t, 1, result.Total)
 	assert.Equal(t, 0, result.Dead)
 	assert.Empty(t, result.Items)
 }
@@ -3443,6 +4196,12 @@ func TestCollectDogfoodIssues_IncludesMissingTests(t *testing.T) {
 	assert.Contains(t, issues, "pure-logic packages with no tests: recipes, goat")
 }
 
+func TestCollectDogfoodIssues_DoesNotFlagMissingSyncCommand(t *testing.T) {
+	report := &DogfoodReport{PipelineCheck: PipelineResult{SyncCallsDomain: false, SyncFileEmitted: false}}
+
+	assert.NotContains(t, collectDogfoodIssues(report, true), "sync uses generic Upsert only")
+}
+
 func TestCollectDogfoodIssues_IncludesNovelFeatureDepthMismatch(t *testing.T) {
 	report := &DogfoodReport{
 		NovelFeaturesCheck: NovelFeaturesCheckResult{
@@ -3480,13 +4239,13 @@ func TestCollectDogfoodIssues_IncludesMissingDataSourceStrategy(t *testing.T) {
 			MissingDataSourceStrategy: []ReimplementationFinding{{
 				Command: "id-hunt",
 				File:    "id_hunt.go",
-				Reason:  "missing // pp:data-source <auto|local|live> annotation",
+				Reason:  "missing // pp:data-source <auto|local|live|computed> annotation",
 			}},
 		},
 	}
 
 	issues := collectDogfoodIssues(report, false)
-	assert.Contains(t, issues, "1/2 novel features missing data-source strategy: id-hunt (id_hunt.go) — missing // pp:data-source <auto|local|live> annotation")
+	assert.Contains(t, issues, "1/2 novel features missing data-source strategy: id-hunt (id_hunt.go) — missing // pp:data-source <auto|local|live|computed> annotation")
 }
 
 func TestDeriveDogfoodVerdict_FailsOnMissingTests(t *testing.T) {
@@ -3552,11 +4311,37 @@ func TestDogfoodExampleCommandPathsFromAgentContext(t *testing.T) {
 	}, paths)
 }
 
+func TestDogfoodExampleCommandPathsRejectsDuplicateSiblingNames(t *testing.T) {
+	payload := []byte("{\n" +
+		"\t\"commands\": [\n" +
+		"\t\t{\"name\": \"root\", \"subcommands\": [\n" +
+		"\t\t\t{\"name\": \"status\"},\n" +
+		"\t\t\t{\"name\": \"status\"}\n" +
+		"\t\t]}\n" +
+		"\t]\n" +
+		"}")
+
+	paths, err := dogfoodExampleCommandPathsFromAgentContext(payload)
+	require.Error(t, err)
+	assert.Nil(t, paths)
+	assert.Contains(t, err.Error(), "root status")
+}
+
+func TestDogfoodExampleCommandPathsRejectsDuplicateRootNames(t *testing.T) {
+	payload := []byte("{\n" +
+		"\t\"commands\": [{\"name\": \"status\"}, {\"name\": \"status\"}]\n" +
+		"}")
+
+	paths, err := dogfoodExampleCommandPathsFromAgentContext(payload)
+	require.Error(t, err)
+	assert.Nil(t, paths)
+	assert.Contains(t, err.Error(), "status")
+}
+
 // passingDogfoodReport returns a DogfoodReport populated with the minimum
 // set of passing sub-check values so deriveDogfoodVerdict returns PASS by
 // default. Tests compose on top of this to isolate the one field they're
-// exercising without tripping an unrelated default-WARN branch (e.g.,
-// PipelineCheck.SyncCallsDomain zero-value triggers WARN).
+// exercising without tripping an unrelated default-WARN branch.
 func passingDogfoodReport() *DogfoodReport {
 	return &DogfoodReport{
 		PipelineCheck: PipelineResult{SyncCallsDomain: true},
@@ -3616,7 +4401,7 @@ EOF
 	require.NoError(t, err, "stderr noise must not break JSON parsing")
 	// auth/login is filtered out because "auth" is in the framework
 	// skip set; only the posts subtree should survive.
-	assert.Equal(t, [][]string{{"posts", "list"}}, paths)
+	assert.Equal(t, []dogfoodAgentCommandPath{{Path: []string{"posts", "list"}}}, paths)
 }
 
 // TestDiscoverExampleCheckCommandsSurfacesStderrOnFailure — when the

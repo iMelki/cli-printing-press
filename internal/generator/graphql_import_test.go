@@ -6,6 +6,7 @@ import (
 
 	"github.com/mvanhorn/cli-printing-press/v4/internal/graphql"
 	"github.com/mvanhorn/cli-printing-press/v4/internal/naming"
+	"github.com/mvanhorn/cli-printing-press/v4/internal/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -56,6 +57,13 @@ func TestGeneratedRESTImportStaysREST(t *testing.T) {
 	t.Parallel()
 
 	apiSpec := minimalSpec("restimportapi")
+	apiSpec.Resources["items"].Endpoints["create"] = spec.Endpoint{
+		Method:      "POST",
+		Path:        "/items",
+		Description: "Create item",
+		Body:        []spec.Param{{Name: "name", Type: "string", Required: true}},
+		Response:    spec.ResponseDef{Type: "object"},
+	}
 	require.False(t, isGraphQLSpec(apiSpec), "minimalSpec must be a REST spec")
 
 	outputDir := filepath.Join(t.TempDir(), naming.CLI(apiSpec.Name))
@@ -69,6 +77,10 @@ func TestGeneratedRESTImportStaysREST(t *testing.T) {
 		"REST import.go must keep issuing POST requests")
 	assert.NotContains(t, importGo, "import is not supported for",
 		"REST import.go must not carry the GraphQL unsupported error")
+	assert.NotContains(t, importGo, `cmd.Flags().BoolVar(&dryRun, "dry-run"`,
+		"REST import must use the root --dry-run flag so deliver and auth see the same guard")
+	assert.Contains(t, importGo, "--dry-run",
+		"REST import examples still document the root dry-run flag")
 
 	requireGeneratedCompiles(t, outputDir)
 }
